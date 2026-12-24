@@ -10,6 +10,7 @@
 #include "zr.h"
 
 volatile int ui_resumed;
+const struct xwin *ui_x;
 
 long now_ms(void)
 {
@@ -87,6 +88,18 @@ int ui_wait(struct keyev *q, int max, const int *xfds, const short *xev, int nx,
 {
     struct pollfd p[40];
     int ifd[8], ni = input_fds(ifd, 8), n = 0, got = 0;
+    if (ui_x) {                 /* keys come from the window; those of the small screen are old news */
+        struct keyev junk[16];
+        for (int i = 0; i < nx && i < 32; i++) p[n++] = (struct pollfd){ xfds[i], xev ? xev[i] : POLLIN, 0 };
+        p[n++] = (struct pollfd){ ui_x->fd(), POLLIN, 0 };
+        for (int i = 0; i < ni; i++) p[n++] = (struct pollfd){ ifd[i], POLLIN, 0 };
+        if (ready) *ready = 0;
+        if (poll(p, n, ui_x->waiting() ? 0 : timeout) < 0) return 0;
+        nx = n - ni - 1;
+        for (int i = 0; i < nx; i++) if (p[i].revents && ready) *ready |= 1u << i;
+        for (int i = 0; i < ni; i++) if (p[nx + 1 + i].revents) input_read(ifd[i], junk, 16);
+        return ui_x->events(q, max);
+    }
     for (int i = 0; i < ni; i++) p[n++] = (struct pollfd){ ifd[i], POLLIN, 0 };
     if (nx > 32) nx = 32;
     for (int i = 0; i < nx; i++) p[n++] = (struct pollfd){ xfds[i], xev ? xev[i] : POLLIN, 0 };
@@ -346,14 +359,40 @@ const char *const help_session[] = {
     "Clipboard|dùng chung 2 bên: copy bên này,",
     "|Ctrl+V bên kia và ngược lại",
     "Alt+V|gõ clipboard thành phím (ô mật khẩu)",
+    "#File",
+    "Alt+C|gửi file: chọn ở máy này. RDP thì",
+    "|Ctrl+V bên kia để dán; VNC thì vào",
+    "|Downloads bên kia (qua SSH)",
+    "Alt+G|nhận file vừa copy bên kia về",
+    "|~/Downloads; bấm lại để dừng",
     "Chia file|RDP: ổ Zero trong This PC",
     "|chính là ~/Downloads máy này",
+    "#Tiếng và thoát",
     "Âm thanh|RDP: chọn ở màn Sửa máy (phím E)",
     "Fn+A S D|tắt tiếng / nhỏ / to",
     "Alt+Q|ngắt kết nối",
     "Alt+Z|bật / tắt gõ tiếng Việt",
 };
 const int nhelp_session = sizeof help_session / sizeof *help_session;
+
+const char *const help_window[] = {
+    "#Cửa sổ trong ZeroDesk",
+    "Chuột|bấm, kéo, cuộn như ngồi tại máy đó",
+    "Kéo cạnh|đổi cỡ; Windows đổi khổ màn theo",
+    "Alt+Enter|toàn màn hình / trở lại",
+    "Fn+H, Win+H|menu: phím Win, Ctrl+Alt+Del...",
+    "Alt+Q|ngắt kết nối (hoặc đóng cửa sổ)",
+    "Alt+I / Alt+Y|menu app / cửa sổ kế (ZeroDesk)",
+    "Alt+M|LCD: chuột bằng Fn (ZeroDesk)",
+    "Alt+X|LCD: hình vừa màn / 1:1 (ZeroDesk)",
+    "#Clipboard và file",
+    "Ctrl+C / Ctrl+V|dùng chung, cả chữ lẫn file",
+    "Alt+C|chọn file để gửi",
+    "Alt+G|nhận file vừa copy bên kia về",
+    "|~/Downloads, dán được ở máy này",
+    "Alt+V|gõ clipboard thành phím",
+};
+const int nhelp_window = sizeof help_window / sizeof *help_window;
 
 const char *const help_files[] = {
     "#Trái: máy này. Phải: máy từ xa",

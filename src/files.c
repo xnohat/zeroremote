@@ -14,7 +14,7 @@
 #define PATHMAX 2048
 struct pane { int remote, n, sel, top; char path[PATHMAX]; struct ent *e; };
 static struct pane P[2];
-static int cur, hidden;
+static int cur, hidden, wide;          /* wide: only the left pane, over the whole screen */
 static char status[320];
 static int status_bad;
 
@@ -130,7 +130,7 @@ static void reload(struct pane *p)
 static void draw_pane(int i)
 {
     struct pane *p = &P[i];
-    int x = i * 160, w = 159, on = i == cur, rows = ROWS;
+    int x = i * 160, w = wide ? fb_w : 159, on = i == cur, rows = ROWS;
     char s[300];
     fb_fill(x, 15, w, 10, on ? C_SEL : 0x2104);
     const char *t = p->path;
@@ -172,10 +172,12 @@ static void draw(const struct host *h)
 /* ---- copying ---- */
 static struct { char name[300]; long long size; long t0, drawn; int files, sending, policy; } X;
 enum { ASK, ALL, NONE_ };
+static void (*idle_)(void);
 
 static int progress(long long done)
 {
     long t = now_ms();
+    if (idle_) idle_();
     char a[24], b[24], v[24], s[120];
     if (t - X.drawn < 120) return 0;
     X.drawn = t;
@@ -407,6 +409,111 @@ static int connect_(struct host *h)
             if (!ui_prompt(t, lab, pw, sizeof pw, 1)) return -1;
         } else if (!strcmp(sf_err, "Đã huỷ") || !ui_confirm("Không kết nối được", sf_err, "thử_lại")) return -1;
     }
+}
+
+/* ---- used from inside a remote session ---- */
+int files_pick(char ***out)
+{
+    static char last[PATHMAX];
+    struct pane *p = &P[0];
+    char np[PATHMAX];
+    int n = 0;
+    P[0].remote = 0;
+    cur = 0;
+    wide = 1;
+    *status = 0;
+    if (!*last || load(p, last, NULL) < 0) load(p, share_dir(), NULL);
+    for (;;) {
+        struct keyev k;
+        fb_fill(0, 0, fb_w, fb_h, C_BG);
+        ui_bar("Chọn file để gửi", "máy này");
+        draw_pane(0);
+        if (*status) fb_textn(F_TINY, 3, fb_h - 23, fb_w, status, status_bad ? C_RED : C_GRN, C_BG);
+        ui_foot("Enter:mở/gửi Space:đánh_dấu G:gửi Esc:huỷ");
+        fb_flush(0, fb_h);
+        if (!ui_key(&k)) continue;
+        *status = 0;
+        int c = k.key >= 'A' && k.key <= 'Z' ? k.key + 32 : k.key, send = 0;
+        switch (c) {
+        case K_UP: case 'f': if (p->sel > 0) p->sel--; break;
+        case K_DOWN: case 'x': if (p->sel < p->n - 1) p->sel++; break;
+        case K_PGUP: p->sel = p->sel > ROWS ? p->sel - ROWS : 0; break;
+        case K_PGDN: p->sel = p->sel + ROWS < p->n ? p->sel + ROWS : p->n ? p->n - 1 : 0; break;
+        case K_LEFT: case 'z': case 127: up(p); break;
+        case ' ': if (p->n) { p->e[p->sel].mark ^= 1; if (p->sel < p->n - 1) p->sel++; } break;
+        case 'h': hidden = !hidden; reload(p); break;
+        case 'g': send = 1; break;
+        case '\r': case K_RIGHT: case 'c':
+            if (!p->n) break;
+            if (p->e[p->sel].dir) { join(np, p->path, p->e[p->sel].name); load(p, np, NULL); }
+            else if (c == '\r') send = 1;
+            break;
+        case 27: wide = 0; return 0;
+        }
+        if (!send || !p->n) continue;
+        int many = marked(p);
+        char **v = calloc(many ? many : 1, sizeof *v);
+        for (int i = 0; v && i < p->n; i++) {
+            if (many ? !p->e[i].mark : i != p->sel) continue;
+            join(np, p->path, p->e[i].name);
+            if ((v[n] = strdup(np))) n++;
+        }
+        snprintf(last, sizeof last, "%s", p->path);
+        wide = 0;
+        *out = v;
+        return n;
+    }
+}
+
+/* copies each path into dir on the other side */
+static int transfer(int from_remote, char **paths, int n, const char *dir, char **got, int *ngot, void (*idle)(void))
+{
+    char dst[PATHMAX];
+    int rc = 0;
+    memset(&X, 0, sizeof X);
+    sf_cancel = 0;
+    *sf_err = 0;
+    sf_progress = progress;
+    idle_ = idle;
+    for (int i = 0; i < n && !rc; i++) {
+        struct ent e = {0};
+        char *name = strrchr(paths[i], '/') + 1;
+        if (strlen(dir) + strlen(name) + 24 > PATHMAX) { snprintf(sf_err, sizeof sf_err, "Đường dẫn quá dài"); rc = -1; break; }
+        if (op_stat(from_remote, paths[i], &e) < 0) {
+            if (!*sf_err) snprintf(sf_err, sizeof sf_err, "Không đọc được %.200s", name);
+            rc = -1;
+            break;
+        }
+        e.name = name;
+        join(dst, dir, name);
+        int before = X.files;
+        rc = copy_tree(from_remote, paths[i], dst, &e, 0);
+        if (!rc && got && (e.dir || X.files > before) && (got[*ngot] = strdup(dst))) ++*ngot;
+    }
+    sf_progress = NULL;
+    idle_ = NULL;
+    sf_cancel = 0;
+    return rc ? -1 : X.files;
+}
+
+int files_send(struct host *h, char **paths, int n, char *where, int wn, void (*idle)(void))
+{
+    struct ent e = {0};
+    char home[PATHMAX];
+    if (!sf_alive() && connect_(h) < 0) return -1;
+    if (sf_realpath(".", home, sizeof home - 16) < 0) return -1;
+    size_t l = strlen(home);
+    snprintf(home + l, sizeof home - l, "%sDownloads", l && home[l - 1] == '/' ? "" : "/");
+    if (sf_stat(home, &e) < 0 || !e.dir) home[l] = 0;
+    snprintf(where, wn, "%s", home);
+    return transfer(0, paths, n, home, NULL, NULL, idle);
+}
+
+int files_fetch(struct host *h, char **paths, int n, char **got, int *ngot, void (*idle)(void))
+{
+    *ngot = 0;
+    if (!sf_alive() && connect_(h) < 0) return -1;
+    return transfer(1, paths, n, share_dir(), got, ngot, idle);
 }
 
 int files_run(struct host *h)

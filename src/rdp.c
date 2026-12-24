@@ -1,5 +1,5 @@
 /* RDP through FreeRDP 3: 16-bit colour, classic bitmap updates, and only the channels for
- * the clipboard (text), one shared folder and sound. That keeps
+ * the clipboard, one shared folder and sound. That keeps
  * memory and CPU low; servers that insist on the graphics pipeline are not supported. */
 #include <freerdp/addin.h>
 #include <freerdp/channels/cliprdr.h>
@@ -7,15 +7,25 @@
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/cmdline.h>
+#include <freerdp/client/disp.h>
+#include <freerdp/channels/disp.h>
+#include <freerdp/codec/color.h>
+#include <freerdp/graphics.h>
 #include <freerdp/event.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/input.h>
 #include <freerdp/scancode.h>
 #include <freerdp/settings.h>
+#include <freerdp/utils/cliprdr_utils.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <winpr/file.h>
+#include <winpr/shell.h>
 #include <winpr/string.h>
 #include <winpr/synch.h>
 #include <winpr/user.h>
@@ -48,7 +58,14 @@ static BOOL desktop_resize(rdpContext *c)
     return TRUE;
 }
 
-/* ---- clipboard: Unicode text both ways ---- */
+/* ---- clipboard: Unicode text and files, both ways ---- */
+#define FILES_ID 0xC0F1             /* our number for FileGroupDescriptorW */
+#define FILE_FLAGS (CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED)
+static char files_name[] = "FileGroupDescriptorW";
+static const struct cfile *mine;    /* files offered to the other side */
+static int nmine, listed;           /* listed: the other side has read the current list, so its numbers fit */
+static int mine_fd = -1, mine_at;
+static UINT32 their_files, want;    /* their number for the format, 0 = none; the data asked for last */
 static CliprdrClientContext *cb;
 static int cb_ready;
 static WCHAR *out;          /* what this side offers, with CR LF line ends and a final 0 */
@@ -57,9 +74,11 @@ static size_t outlen;       /* characters, the 0 included */
 static UINT offer(void)
 {
     CLIPRDR_FORMAT f = { CF_UNICODETEXT, NULL };
+    if (nmine) f = (CLIPRDR_FORMAT){ FILES_ID, files_name };
+    listed = 0;
     CLIPRDR_FORMAT_LIST l = { 0 };
     l.common.msgType = CB_FORMAT_LIST;
-    l.numFormats = out ? 1 : 0;
+    l.numFormats = out || nmine ? 1 : 0;
     l.formats = &f;
     return cb->ClientFormatList(cb, &l);
 }
@@ -67,7 +86,7 @@ static UINT offer(void)
 static UINT cb_monitor_ready(CliprdrClientContext *c, const CLIPRDR_MONITOR_READY *m)
 {
     CLIPRDR_GENERAL_CAPABILITY_SET g = { CB_CAPSTYPE_GENERAL, CB_CAPSTYPE_GENERAL_LEN,
-                                         CB_CAPS_VERSION_2, CB_USE_LONG_FORMAT_NAMES };
+                                         CB_CAPS_VERSION_2, CB_USE_LONG_FORMAT_NAMES | FILE_FLAGS };
     CLIPRDR_CAPABILITIES caps = { 0 };
     caps.common.msgType = CB_CLIP_CAPS;
     caps.cCapabilitiesSets = 1;
@@ -78,25 +97,280 @@ static UINT cb_monitor_ready(CliprdrClientContext *c, const CLIPRDR_MONITOR_READ
     return offer();
 }
 
+static UINT ask_data(UINT32 id)
+{
+    CLIPRDR_FORMAT_DATA_REQUEST q = { 0 };
+    q.common.msgType = CB_FORMAT_DATA_REQUEST;
+    q.requestedFormatId = want = id;
+    return cb->ClientFormatDataRequest(cb, &q);
+}
+
+/* ---- files from the other side: one request at a time, each file into NAME.zrpart first ---- */
+#define PIECE (256 * 1024)
+#define MAXTOP 1000
+static struct {
+    int on, fd;
+    UINT32 n, i, stream;
+    FILEDESCRIPTORW *d;
+    UINT64 size, off;
+    char dir[300], dst[1400], part[1410], name[1100];
+    struct { char *from, *to; } top[MAXTOP];    /* first part of the name there, full path here */
+    int ntop;
+} G = { .fd = -1 };
+
+static void get_end(const char *err)
+{
+    if (G.fd >= 0) { close(G.fd); unlink(G.part); }
+    G.fd = -1;
+    int was = G.on;
+    G.on = 0;
+    if (was && (!err || G.i)) {
+        char *v[MAXTOP];
+        struct stat st;
+        int k = 0;
+        for (int i = 0; i < G.ntop; i++) if (!lstat(G.top[i].to, &st)) v[k++] = G.top[i].to;
+        if (k) sess_fetched(v, k);
+    }
+    if (was && err) sess_fetch_failed(err);
+    for (int i = 0; i < G.ntop; i++) { free(G.top[i].from); free(G.top[i].to); }
+    G.ntop = 0;
+    free(G.d);
+    G.d = NULL;
+}
+
+/* where entry i goes; NULL when the name could leave the folder */
+static const char *get_place(const FILEDESCRIPTORW *f)
+{
+    size_t len = 0;
+    char *u = ConvertWCharNToUtf8Alloc(f->cFileName, ARRAYSIZE(f->cFileName), &len), *rest;
+    int k;
+    if (!u) return NULL;
+    snprintf(G.name, sizeof G.name, "%s", u);
+    free(u);
+    if (!*G.name || strchr(G.name, '/')) return NULL;
+    for (char *p = G.name; *p; p++) if (*p == '\\') *p = '/';
+    for (char *p = G.name; ; p++) {
+        size_t l = strcspn(p, "/");
+        if (!l || (l == 1 && *p == '.') || (l == 2 && p[0] == '.' && p[1] == '.')) return NULL;
+        p += l;
+        if (!*p) break;
+    }
+    if ((rest = strchr(G.name, '/'))) *rest++ = 0;
+    for (k = 0; k < G.ntop; k++) if (!strcmp(G.top[k].from, G.name)) break;
+    if (k == G.ntop) {                          /* never on top of something that is already here */
+        char p[1300];
+        const char *dot = strrchr(G.name, '.');
+        int stem = dot && dot > G.name && !(f->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? (int)(dot - G.name) : (int)strlen(G.name);
+        struct stat st;
+        if (k == MAXTOP) return NULL;
+        snprintf(p, sizeof p, "%s/%s", G.dir, G.name);
+        for (int i = 2; lstat(p, &st) == 0 && i < 10000; i++)
+            snprintf(p, sizeof p, "%s/%.*s (%d)%s", G.dir, stem, G.name, i, G.name + stem);
+        G.top[k].from = strdup(G.name);
+        G.top[k].to = strdup(p);
+        if (!G.top[k].from || !G.top[k].to) return NULL;
+        G.ntop++;
+    }
+    if (rest) snprintf(G.dst, sizeof G.dst, "%s/%s", G.top[k].to, rest);
+    else snprintf(G.dst, sizeof G.dst, "%s", G.top[k].to);
+    if (rest) memmove(G.name, strrchr(G.dst, '/') + 1, strlen(strrchr(G.dst, '/')));
+    return G.dst;
+}
+
+static UINT get_ask(int size_only)
+{
+    CLIPRDR_FILE_CONTENTS_REQUEST q = { 0 };
+    UINT64 left = G.size - G.off;
+    q.common.msgType = CB_FILECONTENTS_REQUEST;
+    q.streamId = ++G.stream;
+    q.listIndex = G.i;
+    q.dwFlags = size_only ? FILECONTENTS_SIZE : FILECONTENTS_RANGE;
+    q.nPositionLow = size_only ? 0 : (UINT32)G.off;
+    q.nPositionHigh = size_only ? 0 : (UINT32)(G.off >> 32);
+    q.cbRequested = size_only ? 8 : left < PIECE ? (UINT32)left : PIECE;
+    return cb->ClientFileContentsRequest(cb, &q);
+}
+
+/* goes on until something has to be asked for */
+static UINT get_next(void)
+{
+    for (; G.i < G.n; G.i++) {
+        const FILEDESCRIPTORW *f = &G.d[G.i];
+        if (G.fd < 0) {
+            const char *p = get_place(f);
+            if (!p) { get_end("Bên kia gửi tên file không hợp lệ"); return CHANNEL_RC_OK; }
+            for (char *s = G.dst + strlen(G.dir) + 1; (s = strchr(s, '/')); *s++ = '/') { *s = 0; mkdir(G.dst, 0755); }
+            if (f->dwFlags & FD_ATTRIBUTES && f->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { mkdir(p, 0755); continue; }
+            snprintf(G.part, sizeof G.part, "%s.zrpart", p);
+            unlink(G.part);
+            G.fd = open(G.part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (G.fd < 0) { get_end("Không ghi được vào ~/Downloads"); return CHANNEL_RC_OK; }
+            G.off = 0;
+            G.size = (UINT64)f->nFileSizeHigh << 32 | f->nFileSizeLow;
+            if (!(f->dwFlags & FD_FILESIZE)) { G.size = UINT64_MAX; return get_ask(1); }
+        }
+        if (G.off < G.size) return get_ask(0);
+        int bad = close(G.fd);
+        G.fd = -1;
+        if (bad || rename(G.part, G.dst)) { unlink(G.part); get_end("Ghi file lỗi"); return CHANNEL_RC_OK; }
+        sess_progress(0, G.name, G.i + 1, G.n, 1, 1);
+    }
+    get_end(NULL);
+    return CHANNEL_RC_OK;
+}
+
+static UINT cb_server_contents(CliprdrClientContext *c, const CLIPRDR_FILE_CONTENTS_RESPONSE *r)
+{
+    if (!G.on || G.fd < 0 || r->streamId != G.stream) return CHANNEL_RC_OK;     /* stopped meanwhile */
+    if (!(r->common.msgFlags & CB_RESPONSE_OK) || (G.off < G.size && !r->cbRequested)) {
+        get_end("Bên kia ngừng gửi file");
+        return CHANNEL_RC_OK;
+    }
+    if (G.size == UINT64_MAX) {
+        if (r->cbRequested < 8) { get_end("Bên kia không cho biết cỡ file"); return CHANNEL_RC_OK; }
+        memcpy(&G.size, r->requestedData, 8);
+        return get_next();
+    }
+    UINT32 n = r->cbRequested;
+    if (n > G.size - G.off) n = (UINT32)(G.size - G.off);
+    for (UINT32 w = 0; w < n;) {
+        ssize_t k = write(G.fd, r->requestedData + w, n - w);
+        if (k <= 0) { get_end("Hết chỗ hoặc ghi file lỗi"); return CHANNEL_RC_OK; }
+        w += k;
+    }
+    G.off += n;
+    sess_progress(0, G.name, G.i + 1, G.n, G.off, G.size);
+    return get_next();
+}
+
+static UINT get_list(const CLIPRDR_FORMAT_DATA_RESPONSE *r)
+{
+    if (!G.on || G.d) return CHANNEL_RC_OK;
+    if (!(r->common.msgFlags & CB_RESPONSE_OK) ||
+        cliprdr_parse_file_list(r->requestedFormatData, r->common.dataLen, &G.d, &G.n) || !G.n) {
+        get_end("Bên kia không đưa danh sách file");
+        return CHANNEL_RC_OK;
+    }
+    G.i = 0;
+    return get_next();
+}
+
+static int c_fetch(const char *dir)
+{
+    if (!cb || !cb_ready || !their_files || G.on) return -1;
+    snprintf(G.dir, sizeof G.dir, "%s", dir);
+    G.on = 1;
+    G.i = G.n = 0;
+    return ask_data(their_files) ? (G.on = 0, -1) : 0;
+}
+
+static void c_fetch_stop(void) { G.on = 0; get_end(NULL); }
+
+/* ---- files from here ---- */
+static void mine_close(void) { if (mine_fd >= 0) close(mine_fd); mine_fd = -1; }
+
+static void c_offer(const struct cfile *f, int n)
+{
+    mine_close();
+    mine = f;
+    nmine = n;
+    free(out);
+    out = NULL;
+    if (cb && cb_ready) offer();
+}
+
+static BYTE *mine_list(UINT32 *len)
+{
+    FILEDESCRIPTORW *d = calloc(nmine, sizeof *d);
+    BYTE *b = NULL;
+    for (int i = 0; d && i < nmine; i++) {
+        const struct cfile *f = &mine[i];
+        UINT64 t = ((UINT64)f->mtime + 11644473600ULL) * 10000000ULL;
+        d[i].dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_WRITESTIME | FD_PROGRESSUI;
+        d[i].dwFileAttributes = f->dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        d[i].ftLastWriteTime.dwLowDateTime = (UINT32)t;
+        d[i].ftLastWriteTime.dwHighDateTime = (UINT32)(t >> 32);
+        d[i].nFileSizeLow = (UINT32)f->size;
+        d[i].nFileSizeHigh = (UINT32)((UINT64)f->size >> 32);
+        if (ConvertUtf8ToWChar(f->rel, d[i].cFileName, ARRAYSIZE(d[i].cFileName)) <= 0) {
+            sess_toast("Có tên file quá dài, không gửi được");
+            free(d);
+            return NULL;
+        }
+        for (WCHAR *w = d[i].cFileName; *w; w++) if (*w == '/') *w = '\\';
+    }
+    if (d && cliprdr_serialize_file_list_ex(FILE_FLAGS, d, nmine, &b, len)) b = NULL;
+    free(d);
+    return b;
+}
+
+static UINT cb_server_wants_file(CliprdrClientContext *c, const CLIPRDR_FILE_CONTENTS_REQUEST *q)
+{
+    CLIPRDR_FILE_CONTENTS_RESPONSE r = { 0 };
+    BYTE *b = NULL;
+    UINT32 n = 0;
+    int ok = 0;
+    if (listed && q->listIndex < (UINT32)nmine && !mine[q->listIndex].dir) {
+        const struct cfile *f = &mine[q->listIndex];
+        UINT64 size = f->size, off = (UINT64)q->nPositionHigh << 32 | q->nPositionLow;
+        if (q->dwFlags & FILECONTENTS_SIZE) {
+            if ((b = malloc(8))) { memcpy(b, &size, 8); n = 8; ok = 1; }
+        } else {
+            UINT32 cap = q->cbRequested < 4u << 20 ? q->cbRequested : 4u << 20;
+            if (mine_fd < 0 || mine_at != (int)q->listIndex) {
+                mine_close();
+                mine_fd = open(f->path, O_RDONLY | O_CLOEXEC);
+                mine_at = q->listIndex;
+            }
+            if (mine_fd >= 0 && (b = malloc(cap + 1))) {
+                ssize_t k = 1;
+                while (n < cap && (k = pread(mine_fd, b + n, cap - n, off + n)) > 0) n += k;
+                ok = k >= 0;
+                if (ok) sess_progress(1, f->rel, q->listIndex + 1, nmine, off + n, size);
+                if (off + n >= size) mine_close();
+            }
+        }
+    }
+    r.common.msgType = CB_FILECONTENTS_RESPONSE;
+    r.common.msgFlags = ok ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
+    r.streamId = q->streamId;
+    r.cbRequested = ok ? n : 0;
+    r.requestedData = b;
+    UINT rc = c->ClientFileContentsResponse(c, &r);
+    free(b);
+    return rc;
+}
+
 static UINT cb_server_formats(CliprdrClientContext *c, const CLIPRDR_FORMAT_LIST *l)
 {
     CLIPRDR_FORMAT_LIST_RESPONSE r = { 0 };
     r.common.msgType = CB_FORMAT_LIST_RESPONSE;
     r.common.msgFlags = CB_RESPONSE_OK;
     UINT rc = c->ClientFormatListResponse(c, &r);
-    for (UINT32 i = 0; !rc && i < l->numFormats; i++) {
-        if (l->formats[i].formatId != CF_UNICODETEXT) continue;
-        CLIPRDR_FORMAT_DATA_REQUEST q = { 0 };
-        q.common.msgType = CB_FORMAT_DATA_REQUEST;
-        q.requestedFormatId = CF_UNICODETEXT;
-        return c->ClientFormatDataRequest(c, &q);
-    }
+    their_files = 0;
+    for (UINT32 i = 0; i < l->numFormats; i++)
+        if (l->formats[i].formatName && !strcmp(l->formats[i].formatName, files_name)) their_files = l->formats[i].formatId;
+    if (their_files) { if (!G.on) sess_files(0); return rc; }
+    for (UINT32 i = 0; !rc && i < l->numFormats; i++)
+        if (l->formats[i].formatId == CF_UNICODETEXT) return ask_data(CF_UNICODETEXT);
     return rc;
 }
 
 static UINT cb_server_wants(CliprdrClientContext *c, const CLIPRDR_FORMAT_DATA_REQUEST *q)
 {
     CLIPRDR_FORMAT_DATA_RESPONSE r = { 0 };
+    if (nmine && q->requestedFormatId == FILES_ID) {
+        UINT32 len = 0;
+        BYTE *b = mine_list(&len);
+        r.common.msgType = CB_FORMAT_DATA_RESPONSE;
+        r.common.msgFlags = b ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
+        r.common.dataLen = b ? len : 0;
+        r.requestedFormatData = b;
+        listed = b != NULL;
+        UINT rc = c->ClientFormatDataResponse(c, &r);
+        free(b);
+        return rc;
+    }
     int ok = out && q->requestedFormatId == CF_UNICODETEXT;
     r.common.msgType = CB_FORMAT_DATA_RESPONSE;
     r.common.msgFlags = ok ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
@@ -108,6 +382,7 @@ static UINT cb_server_wants(CliprdrClientContext *c, const CLIPRDR_FORMAT_DATA_R
 static UINT cb_server_data(CliprdrClientContext *c, const CLIPRDR_FORMAT_DATA_RESPONSE *r)
 {
     size_t n = r->common.dataLen / sizeof(WCHAR), len = 0;
+    if (want != CF_UNICODETEXT) return get_list(r);
     if (!(r->common.msgFlags & CB_RESPONSE_OK) || !r->requestedFormatData || !n) return CHANNEL_RC_OK;
     if (n > CLIP_MAX) { sess_toast("Clipboard bên kia quá lớn, bỏ qua"); return CHANNEL_RC_OK; }
     char *u = ConvertWCharNToUtf8Alloc((const WCHAR *)r->requestedFormatData, n, &len);
@@ -135,12 +410,47 @@ static void c_clip(const char *s, int n)
     if (!u) return;
     free(out);
     out = u;
+    mine_close();
+    nmine = 0;
     outlen = len + 1;           /* the converter leaves a 0 behind the text */
     if (cb && cb_ready) offer();
 }
 
+/* ---- desktop size and pointer shapes, for the window in zerodesk ---- */
+static DispClientContext *disp;
+
+static void c_resize(int w, int h)
+{
+    DISPLAY_CONTROL_MONITOR_LAYOUT m = { .Flags = DISPLAY_CONTROL_MONITOR_PRIMARY, .Width = w & ~3, .Height = h & ~1,
+                                         .DesktopScaleFactor = 100, .DeviceScaleFactor = 100 };
+    if (disp && w >= DISPLAY_CONTROL_MIN_MONITOR_WIDTH && h >= DISPLAY_CONTROL_MIN_MONITOR_HEIGHT)
+        disp->SendMonitorLayout(disp, 1, &m);
+}
+
+static BOOL ptr_new(rdpContext *c, rdpPointer *p) { return TRUE; }
+static void ptr_free(rdpContext *c, rdpPointer *p) {}
+static BOOL ptr_default(rdpContext *c) { sess_cursor(NULL, 0, 0, 0, 0); return TRUE; }
+static BOOL ptr_null(rdpContext *c)
+{
+    static const uint32_t none;
+    sess_cursor(&none, 1, 1, 0, 0);
+    return TRUE;
+}
+static BOOL ptr_move(rdpContext *c, UINT32 x, UINT32 y) { return TRUE; }
+static BOOL ptr_set(rdpContext *c, rdpPointer *p)
+{
+    if (!p->width || !p->height || p->width > 256 || p->height > 256) return TRUE;
+    uint32_t *o = calloc((size_t)p->width * p->height, 4);
+    if (o && freerdp_image_copy_from_pointer_data((BYTE *)o, PIXEL_FORMAT_BGRA32, 0, 0, 0, p->width, p->height,
+            p->xorMaskData, p->lengthXorMask, p->andMaskData, p->lengthAndMask, p->xorBpp, &c->gdi->palette))
+        sess_cursor(o, p->width, p->height, p->xPos, p->yPos);
+    free(o);
+    return TRUE;
+}
+
 static void channel_up(void *ctx, const ChannelConnectedEventArgs *e)
 {
+    if (!strcmp(e->name, DISP_DVC_CHANNEL_NAME)) { disp = e->pInterface; return; }
     if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME)) return;
     cb = e->pInterface;
     cb_ready = 0;
@@ -148,11 +458,14 @@ static void channel_up(void *ctx, const ChannelConnectedEventArgs *e)
     cb->ServerFormatList = cb_server_formats;
     cb->ServerFormatDataRequest = cb_server_wants;
     cb->ServerFormatDataResponse = cb_server_data;
+    cb->ServerFileContentsRequest = cb_server_wants_file;
+    cb->ServerFileContentsResponse = cb_server_contents;
 }
 
 static void channel_down(void *ctx, const ChannelDisconnectedEventArgs *e)
 {
-    if (!strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME)) { cb = NULL; cb_ready = 0; }
+    if (!strcmp(e->name, DISP_DVC_CHANNEL_NAME)) disp = NULL;
+    if (!strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME)) { cb = NULL; cb_ready = 0; their_files = 0; }
 }
 
 static BOOL pre_connect(freerdp *i)
@@ -176,6 +489,9 @@ static BOOL post_connect(freerdp *i)
     i->context->update->PlaySound = no_sound;
     i->context->update->SetKeyboardIndicators = no_leds;
     i->context->update->SetKeyboardImeStatus = no_ime;
+    rdpPointer ptr = { .size = sizeof(rdpPointer), .New = ptr_new, .Free = ptr_free, .Set = ptr_set, .SetNull = ptr_null,
+                       .SetDefault = ptr_default, .SetPosition = ptr_move };
+    graphics_register_pointer(i->context->graphics, &ptr);
     screen(i->context->gdi);
     return TRUE;
 }
@@ -205,6 +521,7 @@ static void drop_instance(void)
     freerdp_context_free(in);
     freerdp_free(in);
     in = NULL;
+    disp = NULL;
     cb = NULL;
     cb_ready = 0;
 }
@@ -245,8 +562,8 @@ static int c_connect(struct host *h, char *err, int n)
               freerdp_settings_set_string(s, FreeRDP_Password, h->pass) &&
               (!*dom || freerdp_settings_set_string(s, FreeRDP_Domain, dom)) &&
               freerdp_settings_set_uint32(s, FreeRDP_ServerPort, host_port(h)) &&
-              freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, rdp_sizes[h->size][0]) &&
-              freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, rdp_sizes[h->size][1]) &&
+              freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, sess_w) &&
+              freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, sess_h) &&
               freerdp_settings_set_uint32(s, FreeRDP_ColorDepth, 16) &&
               freerdp_settings_set_uint32(s, FreeRDP_KeyboardLayout, 0x409) &&
               freerdp_settings_set_uint32(s, FreeRDP_TcpConnectTimeout, 10000);
@@ -277,6 +594,10 @@ static int c_connect(struct host *h, char *err, int n)
     /* channel callbacks then run in our thread, from c_pump() */
     freerdp_settings_set_bool(s, FreeRDP_SynchronousStaticChannels, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, TRUE);
+    if (ui_x) {
+        freerdp_settings_set_bool(s, FreeRDP_SupportDisplayControl, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_DynamicResolutionUpdate, TRUE);
+    }
     if (h->share) {
         const char *drive[] = { "drive", "Zero", share_dir() };
         freerdp_settings_set_string(s, FreeRDP_ClientHostname, "CardputerZero");
@@ -397,8 +718,8 @@ static void c_refresh(void)
     if (c->update->RefreshRect) c->update->RefreshRect(c, 1, &r);
 }
 
-static void c_close(void) { freerdp_disconnect(in); }
+static void c_close(void) { G.on = 0; get_end(NULL); freerdp_disconnect(in); }
 
 const struct backend zr_backend = {
-    c_connect, c_fds, c_pending, c_pump, c_key, c_mouse, c_wheel, c_clip, c_refresh, c_close,
+    c_connect, c_fds, c_pending, c_pump, c_key, c_mouse, c_wheel, c_clip, c_offer, c_fetch, c_fetch_stop, c_resize, c_refresh, c_close,
 };

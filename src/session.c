@@ -7,10 +7,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include "zr.h"
 
 static const struct backend *B;
+
+static struct {
+    struct host *h;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int done, rc;
+    char err[200];
+    int asking;                 /* 1 text, 2 yes/no; the main thread answers and clears it */
+    int secret, yes;
+    char label[400], text[128];
+} C = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 /* ---- the remote picture ---- */
 static uint16_t *rpx;
@@ -22,6 +34,8 @@ static int nlev, lev;
 static double sc = 1, vx, vy;           /* scale and top left corner of the view */
 static int ox, oy;                      /* black border when the desktop is smaller */
 static int paint;                       /* something on the screen changed */
+int sess_w, sess_h;
+static int cur_live;                    /* the session runs in a window: pointer and mouse work */
 
 /* ---- pointer ---- */
 static double mx, my;
@@ -42,7 +56,11 @@ static void toast(const char *s, int ms)
 void sess_toast(const char *s) { toast(s, 1800); }
 
 /* The clipboard is a folder shared with zeroterm and zerobrowser; every new entry has a higher number. */
-static int clip_seen;
+static int clip_seen, clip_sent;
+static long clip_due;
+static char **theirs;            /* VNC: paths copied on the remote side */
+static int ntheirs;
+static void free_paths(char **p, int n) { for (int i = 0; i < n; i++) free(p[i]); free(p); }
 static int clip_newest(void)
 {
     int ids[CLIP_KEEP + 8];
@@ -53,21 +71,48 @@ void sess_clip(const char *s, int n)
 {
     while (n > 0 && !s[n - 1]) n--;     /* some servers send the final 0 of the string too */
     if (n <= 0 || clip_add(s, n) < 0) return;
-    clip_seen = clip_newest();          /* do not send it straight back */
+    clip_seen = clip_sent = clip_newest();      /* do not send it straight back */
+    if (!B->fetch) {
+        free_paths(theirs, ntheirs);
+        ntheirs = cf_paths(s, n, 1, &theirs);
+        if (!ntheirs) theirs = NULL;
+        else { sess_files(ntheirs); return; }
+    }
     toast("Đã nhận clipboard", 900);
+}
+
+static void take_files(char **p, int n)
+{
+    static struct cfile *mine;
+    static int nmine;
+    struct cfile *f = NULL;
+    char s[80];
+    if (!B->offer) { snprintf(s, sizeof s, "Alt+C để gửi %d mục đang copy", n); toast(s, 2500); return; }
+    int c = cf_expand(p, n, &f);
+    if (c < 0) { toast("Quá nhiều file (tối đa 5000)", 2500); return; }
+    if (!c) return;
+    B->offer(f, c);
+    cf_free(mine, nmine);
+    mine = f; nmine = c;
+    snprintf(s, sizeof s, "%d mục sẵn sàng: Ctrl+V bên kia", n);
+    toast(s, 3000);
 }
 
 static void clip_watch(void)
 {
-    static long due;
     long t = now_ms();
-    if (t < due) return;
-    due = t + 700;
+    if (t < clip_due) return;
+    clip_due = t + 700;
     int id = clip_newest(), len;
     if (id <= clip_seen) return;
     clip_seen = id;
     char *d = clip_get(id, &len);
-    if (d && len) B->clip(d, len);
+    char **p = NULL;
+    int n = d ? cf_paths(d, len, 0, &p) : 0, all = 1;
+    for (int i = 0; i < n; i++) all &= !access(p[i], R_OK);
+    if (n && all) take_files(p, n);
+    else if (d && len) B->clip(d, len);
+    free_paths(p, n);
     free(d);
 }
 
@@ -215,7 +260,57 @@ static void render(void)
     fb_flush(0, fb_h);
 }
 
+/* ---- the same in a window ---- */
+static int noted, resize_w, resize_h;
+static long resize_due;
+
+static void render_x(void)
+{
+    if (noted && !note_until) { noted = 0; sess_dirty(0, 0, rw, rh); }
+    if (dx1 > dx0) ui_x->picture(rpx, rw, rh, rst, dx0, dy0, dx1, dy1);
+    dx0 = dx1 = 0;
+    if (!note_until) return;
+    int w = text_width(F_SM, note) + 10;
+    if (w > fb_w) w = fb_w;
+    fb_fill(0, 0, w, 15, C_BAR);
+    fb_textn(F_SM, 5, 1, w, note, C_FG, C_BAR);
+    if (noted > w) sess_dirty(0, 0, rw, rh);        /* a longer one was there */
+    noted = w;
+    ui_x->note(fb_back(), w, 15);
+}
+
+void sess_window(int w, int h)
+{
+    if (w) { resize_w = w; resize_h = h; resize_due = now_ms() + 600; }
+    sess_dirty(0, 0, rw, rh);
+    paint = 1;
+}
+
+/* pointer shapes may come while connecting, when there is no window yet */
+static struct { uint32_t *px; int w, h, x, y, set; } cur;
+static void cursor_show(void) { if (cur.set && ui_x) ui_x->cursor(cur.px, cur.w, cur.h, cur.x, cur.y); }
+void sess_cursor(const uint32_t *argb, int w, int h, int hx, int hy)
+{
+    if (!sess_w || w > 256 || h > 256) return;
+    free(cur.px);
+    cur.px = NULL;
+    if (argb && (cur.px = malloc((size_t)w * h * 4))) memcpy(cur.px, argb, (size_t)w * h * 4);
+    cur.w = w; cur.h = h; cur.x = hx; cur.y = hy;
+    cur.set = 1;
+    if (cur_live) cursor_show();
+}
+
 /* ---- mouse ---- */
+void sess_mouse(int x, int y, int b, int changed)
+{
+    if (!cur_live) return;
+    mx = x; my = y;
+    if (changed) B->mouse(x, y, buttons, 0);
+    buttons = b;
+    B->mouse(x, y, b, changed);
+}
+void sess_wheel(int x, int y, int up) { if (cur_live) B->wheel(x, y, up); }
+
 static void send_buttons(int b)
 {
     int ch = b ^ buttons;
@@ -306,6 +401,130 @@ static int mouse_tick(void)
     return 12;
 }
 
+/* ---- files ----
+ * RDP carries them on its clipboard. VNC has nothing for files, so there they go over SFTP to
+ * the same machine: sent files land in its Downloads, and files copied there are recognised by
+ * the paths file managers put on the clipboard as text. */
+static int fetching;
+
+void sess_files(int n)
+{
+    char s[80];
+    if (n) snprintf(s, sizeof s, "Bên kia copy %d file: Alt+G để nhận", n);
+    else snprintf(s, sizeof s, "Bên kia copy file: Alt+G để nhận");
+    toast(s, 3500);
+}
+
+void sess_progress(int sending, const char *name, int i, int n, long long done, long long size)
+{
+    static long due;
+    char s[80], nm[64];
+    long t = now_ms();
+    if (t < due && done < size) return;
+    due = t + 250;
+    const char *e = name;           /* cut between characters */
+    for (uint32_t c; *e && e - name < 40;) e = utf8_next(e, &c);
+    snprintf(nm, sizeof nm, "%.*s%s", (int)(e - name), name, *e ? "..." : "");
+    snprintf(s, sizeof s, "%s %d/%d %.48s %d%%", sending ? "Gửi" : "Nhận", i, n, nm, size > 0 ? (int)(done * 100 / size) : 100);
+    toast(s, 1500);
+}
+
+void sess_fetched(char *const *paths, int n)
+{
+    char s[80];
+    fetching = 0;
+    if (cf_to_clip(paths, n) == 0) clip_seen = clip_newest();
+    snprintf(s, sizeof s, "Đã nhận %d mục vào ~/Downloads", n);
+    toast(s, 3000);
+}
+
+void sess_fetch_failed(const char *why) { fetching = 0; toast(why, 4000); }
+
+static void idle_pump(void)
+{
+    char err[200];
+    B->pump(err, sizeof err);       /* a lost connection shows up again in the main loop */
+}
+
+/* the machine we look at, as an SSH machine: a saved one with this address, or ask */
+static struct host *ssh_host(void)
+{
+    static struct host s;
+    if (*s.addr) return &s;
+    for (int i = 0; i < nhosts; i++) if (hosts[i].type == T_SSH && !strcasecmp(hosts[i].addr, C.h->addr)) return s = hosts[i], &s;
+    struct host t = { .type = T_SSH };
+    snprintf(t.addr, sizeof t.addr, "%s", C.h->addr);
+    snprintf(t.name, sizeof t.name, "SSH %.40s", C.h->name);
+    if (!ui_prompt("VNC gửi / nhận file qua SSH", "User SSH của máy kia:", t.user, sizeof t.user, 0) || !*t.user) return NULL;
+    s = t;
+    return &s;
+}
+
+static void sftp_failed(void)
+{
+    static char m[330];
+    snprintf(m, sizeof m, "%.320s", sf_err);
+    if (*m && strcmp(m, "Đã huỷ")) ui_msg("Chép file lỗi", m);
+    else toast("Đã huỷ", 900);
+}
+
+static void redraw(void)        /* after a screen of its own */
+{
+    sess_dirty(0, 0, rw, rh);
+    input_reset();
+    go_x = go_y = wheel = 0;
+    ui_resumed = 0;
+    paint = 1;
+}
+
+static void send_files(void)
+{
+    char **p = NULL, where[300] = "", m[400];
+    int n = 0, len, id = clip_newest();
+    if (!B->offer && id != clip_sent) {         /* files copied here, for example in a file manager */
+        char *d = clip_get(0, &len);
+        n = d ? cf_paths(d, len, 0, &p) : 0;
+        for (int i = 0; i < n; i++) if (access(p[i], R_OK)) { free_paths(p, n); p = NULL; n = 0; }
+        free(d);
+        clip_sent = id;                         /* the next time it is the list */
+        if (n) {
+            snprintf(m, sizeof m, "Gửi %d mục đang copy?\n%.200s%s", n, strrchr(p[0], '/') + 1, n > 1 ? " ..." : "");
+            if (!ui_confirm("Gửi file", m, "gửi")) { free_paths(p, n); redraw(); return; }
+        }
+    }
+    if (!n) n = files_pick(&p);
+    if (n && B->offer) {
+        if (cf_to_clip(p, n) < 0) toast("Quá nhiều file", 1500);
+        else { clip_seen = 0; clip_due = 0; }   /* offered even when it is the newest entry already */
+    } else if (n) {
+        struct host *h = ssh_host();
+        int c = h ? files_send(h, p, n, where, sizeof where, idle_pump) : -2;
+        if (c >= 0) { snprintf(m, sizeof m, "Đã gửi %d file vào %.40s", c, where); toast(m, 4000); }
+        else if (c == -1) sftp_failed();
+    }
+    free_paths(p, n);
+    redraw();
+}
+
+static void get_files(void)
+{
+    if (B->fetch) {
+        if (fetching) { fetching = 0; B->fetch_stop(); toast("Đã dừng nhận file", 1200); }
+        else if (B->fetch(share_dir()) < 0) toast("Bên kia chưa copy file nào", 1800);
+        else { fetching = 1; toast("Đang hỏi danh sách file...", 3000); }
+        return;
+    }
+    if (!ntheirs) { toast("Bên kia chưa copy file nào", 1800); return; }
+    struct host *h = ssh_host();
+    char **got = calloc(ntheirs, sizeof *got);
+    int ng = 0, c = h && got ? files_fetch(h, theirs, ntheirs, got, &ng, idle_pump) : -2;
+    if (ng) sess_fetched(got, ng);
+    if (c == -1) sftp_failed();
+    for (int i = 0; i < ng; i++) free(got[i]);
+    free(got);
+    redraw();
+}
+
 /* ---- keys ---- */
 static const char us_lo[58] = "\0\0" "1234567890-=" "\0\0" "qwertyuiop[]" "\0\0"
                               "asdfghjkl;'`" "\0" "\\" "zxcvbnm,./" "\0" "*" "\0" " ";
@@ -342,8 +561,9 @@ static void type_clip(void)
     toast(n >= 4000 ? "Đã gõ 4000 ký tự đầu" : "Đã gõ clipboard", 1200);
 }
 
-enum { A_QUIT = 1, A_MOUSE, A_CLIP, A_REFRESH, A_IN, A_OUT, A_HELP, A_DBL, A_KEY };
+enum { A_QUIT = 1, A_MOUSE, A_CLIP, A_REFRESH, A_IN, A_OUT, A_HELP, A_DBL, A_SEND, A_GET, A_FULL, A_KEY };
 static int quit;
+void sess_window_closed(void) { if (!cur_live) _exit(0); quit = 1; }
 
 static void action(int a)
 {
@@ -361,11 +581,15 @@ static void action(int a)
         break;
     }
     case A_DBL: click(1); click(1); break;
-    case A_HELP: ui_help(help_session, nhelp_session); break;
+    case A_SEND: if (dragging) drop(); send_files(); break;
+    case A_GET: if (dragging) drop(); get_files(); break;
+    case A_FULL: if (ui_x) ui_x->fullscreen(); break;
+    case A_HELP: if (ui_x) ui_help(help_window, nhelp_window); else ui_help(help_session, nhelp_session); sess_dirty(0, 0, rw, rh); break;
     }
 }
 
-static const struct { const char *label, *hint; int act, key, mods; } menu[] = {
+struct item { const char *label, *hint; int act, key, mods; };
+static const struct item menu_lcd[] = {
     { "Phím Windows", "", A_KEY, K_META, 0 },
     { "Ctrl+Alt+Del", "", A_KEY, K_DEL, M_CTRL | M_ALT },
     { "Alt+Tab", "", A_KEY, '\t', M_ALT },
@@ -374,6 +598,8 @@ static const struct { const char *label, *hint; int act, key, mods; } menu[] = {
     { "Win+D", "", A_KEY, 'd', M_META },
     { "Win+L", "", A_KEY, 'l', M_META },
     { "Gõ clipboard", "Alt+V", A_CLIP, 0, 0 },
+    { "Gửi file", "Alt+C", A_SEND, 0, 0 },
+    { "Nhận file", "Alt+G", A_GET, 0, 0 },
     { "Chuột / mũi tên", "Alt+M", A_MOUSE, 0, 0 },
     { "Double click", "Alt+D", A_DBL, 0, 0 },
     { "Phóng to", "Alt+2", A_IN, 0, 0 },
@@ -382,22 +608,40 @@ static const struct { const char *label, *hint; int act, key, mods; } menu[] = {
     { "Hướng dẫn", "", A_HELP, 0, 0 },
     { "Ngắt kết nối", "Alt+Q", A_QUIT, 0, 0 },
 };
-#define NMENU (int)(sizeof menu / sizeof *menu)
+static const struct item menu_x[] = {
+    { "Phím Windows", "", A_KEY, K_META, 0 },
+    { "Ctrl+Alt+Del", "", A_KEY, K_DEL, M_CTRL | M_ALT },
+    { "Alt+Tab", "", A_KEY, '\t', M_ALT },
+    { "Alt+F4", "", A_KEY, K_F1 + 3, M_ALT },
+    { "Win+R", "", A_KEY, 'r', M_META },
+    { "Win+D", "", A_KEY, 'd', M_META },
+    { "Win+L", "", A_KEY, 'l', M_META },
+    { "Gửi file", "Alt+C", A_SEND, 0, 0 },
+    { "Nhận file", "Alt+G", A_GET, 0, 0 },
+    { "Gõ clipboard", "Alt+V", A_CLIP, 0, 0 },
+    { "Toàn màn hình", "Alt+Enter", A_FULL, 0, 0 },
+    { "Tải lại hình", "", A_REFRESH, 0, 0 },
+    { "Hướng dẫn", "", A_HELP, 0, 0 },
+    { "Ngắt kết nối", "Alt+Q", A_QUIT, 0, 0 },
+};
+#define menu (ui_x ? menu_x : menu_lcd)
+#define NMENU (int)(ui_x ? sizeof menu_x / sizeof *menu_x : sizeof menu_lcd / sizeof *menu_lcd)
 static int menu_on, menu_sel;
 
 static void draw_menu(void)
 {
     int rows = (NMENU + 1) / 2;
-    fb_blend(0, 0, fb_w, fb_h, 0);
-    fb_fill(6, 8, fb_w - 12, rows * 16 + 20, C_BG);
+    if (ui_x) fb_fill(0, 0, fb_w, fb_h, C_BG);      /* nothing of the session is drawn there */
+    else fb_blend(0, 0, fb_w, fb_h, 0);
+    fb_fill(6, 5, fb_w - 12, rows * 15 + 22, C_BG);
     for (int i = 0; i < NMENU; i++) {
-        int x = 10 + i / rows * 152, y = 11 + i % rows * 16;
+        int x = 10 + i / rows * 152, y = 8 + i % rows * 15;
         uint16_t bg = i == menu_sel ? C_SEL : C_BG;
         fb_fill(x, y, 148, 15, bg);
         fb_textn(F_SM, x + 4, y + 1, x + 148, menu[i].label, C_FG, bg);
         fb_textn(F_TINY, x + 146 - text_width(F_TINY, menu[i].hint), y + 3, x + 148, menu[i].hint, C_DIM, bg);
     }
-    fb_keybar(12, 13 + rows * 16, fb_w - 10, "Fn+FZXC:chọn Enter:gửi Esc:đóng", C_BG);
+    fb_keybar(12, 11 + rows * 15, fb_w - 10, "Fn+FZXC:chọn Enter:gửi Esc:đóng", C_BG);
     fb_flush(0, fb_h);
 }
 
@@ -417,6 +661,7 @@ static void menu_key(struct keyev k)
         break;
     case 27: case K_HELP: menu_on = 0; break;
     }
+    if (ui_x && !menu_on) sess_dirty(0, 0, rw, rh);
     paint = 1;
 }
 
@@ -428,10 +673,22 @@ static void on_key(struct keyev k)
         if (k.val == 1) { if (dragging) drop(); go_x = go_y = wheel = 0; menu_on = 1; menu_sel = 0; paint = 1; }
         return;
     }
+    if (ui_x) {
+        if (k.mods == M_ALT) switch (low) {
+        case '\r': action(A_FULL); return;
+        case 'c': action(A_SEND); return;
+        case 'g': action(A_GET); return;
+        case 'v': action(A_CLIP); return;
+        case 'q': action(A_QUIT); return;
+        }
+        B->key(k.key, k.mods);
+        return;
+    }
     if (mouse_key(k) || k.key == K_FN || !k.val) return;
     if (k.mods == M_ALT) {
         static const struct { char c; int a; } sh[] = {
             {'1', A_OUT}, {'2', A_IN}, {'m', A_MOUSE}, {'v', A_CLIP}, {'r', A_REFRESH}, {'q', A_QUIT}, {'d', A_DBL},
+            {'c', A_SEND}, {'g', A_GET},
         };
         for (unsigned i = 0; i < sizeof sh / sizeof *sh; i++)
             if (sh[i].c == low) { if (k.val == 1) action(sh[i].a); return; }
@@ -442,17 +699,6 @@ static void on_key(struct keyev k)
 }
 
 /* ---- connecting, in a thread so that Esc always works ---- */
-static struct {
-    struct host *h;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    int done, rc;
-    char err[200];
-    int asking;                 /* 1 text, 2 yes/no; the main thread answers and clears it */
-    int secret, yes;
-    char label[400], text[128];
-} C = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
-
 static int ask(int kind)
 {
     C.asking = kind;
@@ -534,10 +780,9 @@ static int do_connect(struct host *h)
     return C.rc;
 }
 
-static const struct backend *load(int type)
+static const void *plugin(const char *so, const char *sym)
 {
     char p[512], self[400];
-    const char *so = type == T_RDP ? "zr-rdp.so" : "zr-vnc.so";
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     self[n > 0 ? n : 0] = 0;
     char *s = strrchr(self, '/');
@@ -545,7 +790,7 @@ static const struct backend *load(int type)
     snprintf(p, sizeof p, "%s/%s", self, so);       /* source tree */
     if (access(p, R_OK)) snprintf(p, sizeof p, "/usr/lib/zeroremote/%s", so);
     void *l = dlopen(p, RTLD_NOW);
-    const struct backend *b = l ? dlsym(l, "zr_backend") : NULL;
+    const void *b = l ? dlsym(l, sym) : NULL;
     if (!b) {
         const char *e = dlerror();
         ui_msg("Thiếu thư viện", e ? e : p);
@@ -553,11 +798,29 @@ static const struct backend *load(int type)
     return b;
 }
 
+/* inside zerodesk */
+static void open_window(struct host *h)
+{
+    char t[80];
+    const struct xwin *x = plugin("zr-x11.so", "zr_xwin");
+    snprintf(t, sizeof t, "%s - %s", *h->name ? h->name : h->addr, type_name[h->type]);
+    if (!x || x->open(t) < 0) return;           /* the small picture still works */
+    fb_fill(0, 0, fb_w, fb_h, 0);
+    fb_text(F_SM, 40, 78, "Đang mở trong cửa sổ riêng", C_DIM, 0);
+    fb_flush(0, fb_h);
+    ui_x = x;
+    x->size(&sess_w, &sess_h);
+    sess_w &= ~3;
+    sess_h &= ~1;
+}
+
 /* 0 = finished, 1 = connect again */
 int session_run(struct host *h)
 {
     char err[200] = "";
-    if (!(B = load(h->type))) return 0;
+    if (!(B = plugin(h->type == T_RDP ? "zr-rdp.so" : "zr-vnc.so", "zr_backend"))) return 0;
+    sess_w = rdp_sizes[h->size][0]; sess_h = rdp_sizes[h->size][1];
+    if (getenv("ZDWIN_DIR") && getenv("DISPLAY")) open_window(h);
     for (int rc; (rc = do_connect(h)) != 0;) {
         fb_fill(0, 0, fb_w, fb_h, 0);
         if (rc == -2) {
@@ -567,7 +830,8 @@ int session_run(struct host *h)
         } else if (!ui_confirm("Không kết nối được", *C.err ? C.err : "Lỗi không rõ", "thử_lại")) leave(0);
     }
     input_reset();
-    toast("Fn+H: menu   Alt+1/2: thu phóng", 3000);
+    if (ui_x) { cur_live = 1; cursor_show(); toast("Fn+H: menu   Alt+Enter: toàn màn hình", 3000); }
+    else toast("Fn+H: menu   Alt+1/2: thu phóng", 3000);
     long last = 0, cost = 0;
     int gone = 0;
     while (!quit) {
@@ -582,7 +846,8 @@ int session_run(struct host *h)
             long due = last + (cost * 2 > 33 ? cost * 2 : 33) - now;    /* leave time for the network */
             if (due <= 0) {
                 paint = 0;
-                render();
+                if (ui_x) { if (!menu_on) render_x(); }
+                else render();
                 if (menu_on) draw_menu();
                 last = now_ms();
                 cost = last - now;
@@ -591,6 +856,11 @@ int session_run(struct host *h)
             if (due < to) to = due;
         }
         clip_watch();
+        if (resize_due) {
+            long t = resize_due - now_ms();
+            if (t <= 0) { resize_due = 0; if (B->resize && (resize_w != rw || resize_h != rh)) B->resize(resize_w, resize_h); }
+            else if (t < to) to = t;
+        }
         if (B->pending()) to = 0;
         int st = input_sticky(), n = ui_wait(q, 32, fds, NULL, nf, to, NULL);
         for (int i = 0; i < n && !quit; i++) on_key(q[i]);
@@ -598,6 +868,8 @@ int session_run(struct host *h)
         if (quit) break;
         if (B->pump(err, sizeof err) < 0) { gone = 1; break; }
     }
+    sf_close();
+    cur_live = 0;
     if (!gone) { if (buttons) send_buttons(0); B->close(); leave(0); }
     fb_fill(0, 0, fb_w, fb_h, 0);
     return ui_confirm("Mất kết nối", *err ? err : "Máy từ xa đã đóng kết nối", "kết_nối_lại");

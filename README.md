@@ -5,8 +5,14 @@ Client RDP, VNC, SSH và SCP cho M5 CardputerZero: màn 320x170, ít RAM, chỉ 
 - **RDP** (FreeRDP 3, có NLA): chọn khổ màn từ 640x340 đến 1600x850. Khoảng 50-55 MB RAM khi kết nối.
 - **VNC** (libvncclient): khoảng 10 MB RAM với màn 1280x720.
 - **Clipboard** dùng chung hai chiều cho RDP và VNC (chữ, tối đa 256 KB): copy bên này, Ctrl+V bên kia và ngược lại.
+- **Copy/paste file**: Alt+C chọn file hoặc thư mục để gửi, Alt+G nhận thứ vừa copy bên kia về `~/Downloads` (không ghi đè, tên trùng thì thêm số).
+  - RDP: file nằm trên clipboard, qua bên kia bấm Ctrl+V.
+  - VNC: giao thức không có phần file nên app chép qua SSH tới cùng địa chỉ, gửi vào Downloads bên kia. Máy đó phải bật SSH.
+  - Trong ZeroDesk (từ 0.4.0): file copy ở trình quản lý file dùng được luôn, file nhận về dán lại được.
 - **Chia file qua RDP**: Windows thấy ổ `Zero`, chính là `~/Downloads` của máy này. Bật/tắt cho từng máy.
 - **Âm thanh RDP**: nghe tiếng máy kia trên loa máy này. Từng máy chọn được: nghe ở đây, để máy kia kêu, hoặc tắt.
+- **Trong ZeroDesk** (từ 0.4.0): RDP và VNC mở ở cửa sổ riêng, đúng độ phân giải, dùng chuột thật, hiện hình con trỏ của máy kia.
+  Đổi cỡ cửa sổ thì Windows đổi khổ màn theo (VNC thì phóng vừa cửa sổ). Alt+Enter toàn màn hình, Fn+H (bàn phím ngoài: Win+H) mở menu, Alt+Q ngắt.
 - **SSH**: mở `ssh` trong ZeroTerm.
 - **SCP**: hai khung, trái là máy này, phải là máy từ xa. Đi qua `ssh` nên dùng chung key và known_hosts.
 
@@ -37,8 +43,8 @@ Bàn phím ngoài không có Fn: giữ phím Win thay Fn.
 - VNC thường không mã hoá: chỉ nên dùng trong mạng nhà hoặc qua Tailscale.
 - Chỉ bật bộ gõ tiếng Việt ở một bên. Unikey bên Windows đang bật thì "dir" sẽ thành "dỉ".
 - Khi đang nối, máy từ xa đọc được clipboard, và đọc/ghi được `~/Downloads` nếu bật chia file. Máy lạ thì chọn "Chia file: Không".
-- VNC không có chuẩn chia file: dùng SCP. Server VNC đời cũ không nhận chữ có dấu qua clipboard, lúc đó dùng Alt+V.
-- RDP chưa có micro, chưa copy/paste được file (chỉ chữ), và không vào được máy bắt buộc kênh đồ hoạ RDPGFX (như GNOME Remote Desktop).
+- Nhận file qua VNC cần trình quản lý file bên kia để đường dẫn vào clipboard dạng chữ (nhiều app Linux có, Windows Explorer thì không). Server VNC đời cũ không nhận chữ có dấu qua clipboard, lúc đó dùng Alt+V.
+- RDP chưa có micro, và không vào được máy bắt buộc kênh đồ hoạ RDPGFX (như GNOME Remote Desktop).
 
 ## Build
 

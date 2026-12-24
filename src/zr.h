@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_VERSION "0.3.0"
+#define ZR_VERSION "0.5.0"
 
 /* ---- fonts (fonts.c, from zeroterm) ---- */
 struct font {
@@ -69,6 +69,14 @@ int clip_list(int *ids, int max);
 int clip_del(int id);
 int clip_use(int id);
 
+/* ---- files on the clipboard (cfiles.c) ---- */
+struct cfile { char *path, *rel; long long size; long mtime; int dir; };    /* rel: name as seen by the receiver, with / */
+/* The paths when every line is a file:// address (plain: or an absolute path), else 0. They need not exist here. */
+int cf_paths(const char *s, int len, int plain, char ***out);
+int cf_expand(char **paths, int n, struct cfile **out);     /* with everything inside folders; -1 = too many */
+void cf_free(struct cfile *f, int n);
+int cf_to_clip(char *const *paths, int n);
+
 /* ---- widgets (ui.c) ---- */
 long now_ms(void);
 int ui_init(void);                      /* screen + keyboard; -1 on failure */
@@ -86,8 +94,8 @@ int ui_confirm(const char *title, const char *msg, const char *yes);            
 void ui_msg(const char *title, const char *msg);
 void ui_busy(const char *title, const char *msg);
 void ui_help(const char *const *lines, int n);
-extern const char *const help_session[], *const help_main[], *const help_files[];
-extern const int nhelp_session, nhelp_main, nhelp_files;
+extern const char *const help_window[], *const help_session[], *const help_main[], *const help_files[];
+extern const int nhelp_window, nhelp_session, nhelp_main, nhelp_files;
 
 #define C_BG      0x0000
 #define C_BAR     0x18E3
@@ -132,16 +140,45 @@ struct backend {
     void (*mouse)(int x, int y, int buttons, int changed);  /* bit 0 left, 1 middle, 2 right */
     void (*wheel)(int x, int y, int up);
     void (*clip)(const char *utf8, int len);    /* the clipboard here has new text; may be called early */
+    /* files, RDP only; NULL where the protocol has none */
+    void (*offer)(const struct cfile *f, int n);    /* f stays valid until the next offer */
+    int (*fetch)(const char *dir);      /* starts bringing over what was copied there; -1 = nothing to bring */
+    void (*fetch_stop)(void);           /* nothing happens when idle */
+    void (*resize)(int w, int h);       /* asks for another desktop size; NULL = not possible */
     void (*refresh)(void);
     void (*close)(void);
 };
 int session_run(struct host *h);
+/* A window for the session, inside zerodesk (zr-x11.so). NULL everywhere else. */
+struct xwin {
+    int (*open)(const char *title);     /* 0 ok; does nothing when it is open already */
+    void (*size)(int *w, int *h);
+    int (*fd)(void);
+    int (*waiting)(void);               /* events already read from the socket */
+    int (*events)(struct keyev *out, int max);
+    void (*picture)(const uint16_t *px, int w, int h, int stride, int x0, int y0, int x1, int y1);
+    void (*dialog)(const uint16_t *px); /* the small screen on top, until the next picture() */
+    void (*note)(const uint16_t *px, int w, int h);     /* the top left w x h of the small screen */
+    void (*cursor)(const uint32_t *argb, int w, int h, int hx, int hy);
+    void (*fullscreen)(void);
+};
+extern const struct xwin *ui_x;
+extern int sess_w, sess_h;                                  /* desktop size to ask for */
+void sess_mouse(int x, int y, int buttons, int changed);
+void sess_wheel(int x, int y, int up);
+void sess_window(int w, int h);                             /* new size; 0 = only repaint */
+void sess_window_closed(void);
 /* called by the backends */
+void sess_cursor(const uint32_t *argb, int w, int h, int hx, int hy);   /* pointer shape, NULL = arrow */
 void sess_screen(uint16_t *px, int w, int h, int stride);   /* new or resized RGB565 desktop */
 void sess_dirty(int x, int y, int w, int h);
 void sess_pointer(int x, int y);                            /* the server moved the pointer */
 void sess_clip(const char *utf8, int len);                  /* text copied on the remote side */
 void sess_toast(const char *s);
+void sess_files(int n);                                     /* files were copied on the remote side */
+void sess_progress(int sending, const char *name, int i, int n, long long done, long long size);
+void sess_fetch_failed(const char *why);
+void sess_fetched(char *const *paths, int n);               /* new files or folders are here */
 char *sess_ask(const char *label, int secret);              /* connect thread only; malloc'd or NULL */
 int sess_confirm(const char *msg);                          /* connect thread only */
 int us_key(int ch, int *shift);     /* evdev code (= PC scancode) of a character on a US keyboard, 0 = none */
@@ -169,4 +206,8 @@ int sf_put(int fd, const char *remote, unsigned mode);
 
 /* ---- two-pane file copy (files.c) ---- */
 int files_run(struct host *h);
+int files_pick(char ***paths);              /* choose files on this machine; count, 0 = cancelled */
+/* over SFTP to h, connecting first when needed; number of files copied or -1. idle runs meanwhile. */
+int files_send(struct host *h, char **paths, int n, char *where, int wn, void (*idle)(void));
+int files_fetch(struct host *h, char **paths, int n, char **got, int *ngot, void (*idle)(void));
 #endif

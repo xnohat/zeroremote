@@ -105,6 +105,7 @@ uint16_t *fb_back(void) { return fbp; }
 
 void fb_flush(int y0, int y1)
 {
+    if (ui_x) { ui_x->dialog(fbp); return; }
     if (y0 < 0) y0 = 0;
     if (y1 > fb_h) y1 = fb_h;
     for (int y = y0; y < y1; y++)

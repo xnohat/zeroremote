@@ -37,6 +37,18 @@ static rfbBool alloc_fb(rfbClient *c)
 
 static void got_update(rfbClient *c, int x, int y, int w, int h) { sess_dirty(x, y, w, h); }
 
+static void got_cursor(rfbClient *c, int hx, int hy, int w, int h, int bpp)
+{
+    uint32_t *o = bpp == 2 && w > 0 && h > 0 && w <= 256 && h <= 256 && c->rcSource && c->rcMask ? calloc((size_t)w * h, 4) : NULL;
+    if (!o) return;
+    for (int i = 0; i < w * h; i++) {
+        unsigned v = ((uint16_t *)c->rcSource)[i];
+        if (c->rcMask[i]) o[i] = 0xff000000u | (v >> 11) * 255 / 31 << 16 | (v >> 5 & 63) * 255 / 63 << 8 | (v & 31) * 255 / 31;
+    }
+    sess_cursor(o, w, h, hx, hy);
+    free(o);
+}
+
 static char *password(void)
 {
     asked = 1;
@@ -182,6 +194,7 @@ static int c_connect(struct host *h, char *err, int n)
     cl->MallocFrameBuffer = alloc_fb;
     cl->canHandleNewFBSize = TRUE;
     cl->GotFrameBufferUpdate = got_update;
+    cl->GotCursorShape = got_cursor;
     cl->GetPassword = get_password;
     cl->GetCredential = get_cred;
     cl->GotXCutTextUTF8 = no_text;
@@ -308,5 +321,5 @@ static void c_refresh(void) { SendFramebufferUpdateRequest(cl, 0, 0, cl->width, 
 static void c_close(void) { rfbClientCleanup(cl); }
 
 const struct backend zr_backend = {
-    c_connect, c_fds, c_pending, c_pump, c_key, c_mouse, c_wheel, c_clip, c_refresh, c_close,
+    c_connect, c_fds, c_pending, c_pump, c_key, c_mouse, c_wheel, c_clip, NULL, NULL, NULL, NULL, c_refresh, c_close,
 };
