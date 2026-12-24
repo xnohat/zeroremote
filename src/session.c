@@ -39,6 +39,38 @@ static void toast(const char *s, int ms)
     paint = 1;
 }
 
+void sess_toast(const char *s) { toast(s, 1800); }
+
+/* The clipboard is a folder shared with zeroterm and zerobrowser; every new entry has a higher number. */
+static int clip_seen;
+static int clip_newest(void)
+{
+    int ids[CLIP_KEEP + 8];
+    return clip_list(ids, CLIP_KEEP + 8) ? ids[0] : 0;
+}
+
+void sess_clip(const char *s, int n)
+{
+    while (n > 0 && !s[n - 1]) n--;     /* some servers send the final 0 of the string too */
+    if (n <= 0 || clip_add(s, n) < 0) return;
+    clip_seen = clip_newest();          /* do not send it straight back */
+    toast("Đã nhận clipboard", 900);
+}
+
+static void clip_watch(void)
+{
+    static long due;
+    long t = now_ms();
+    if (t < due) return;
+    due = t + 700;
+    int id = clip_newest(), len;
+    if (id <= clip_seen) return;
+    clip_seen = id;
+    char *d = clip_get(id, &len);
+    if (d && len) B->clip(d, len);
+    free(d);
+}
+
 void sess_dirty(int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0) return;
@@ -558,6 +590,7 @@ int session_run(struct host *h)
             }
             if (due < to) to = due;
         }
+        clip_watch();
         if (B->pending()) to = 0;
         int st = input_sticky(), n = ui_wait(q, 32, fds, NULL, nf, to, NULL);
         for (int i = 0; i < n && !quit; i++) on_key(q[i]);

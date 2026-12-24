@@ -343,7 +343,11 @@ const char *const help_session[] = {
     "Alt+R|tải lại hình",
     "#Khác",
     "Fn+H|menu phím đặc biệt",
-    "Alt+V|gõ nội dung clipboard sang",
+    "Clipboard|dùng chung 2 bên: copy bên này,",
+    "|Ctrl+V bên kia và ngược lại",
+    "Alt+V|gõ clipboard thành phím (ô mật khẩu)",
+    "Chia file|RDP: ổ Zero trong This PC",
+    "|chính là ~/Downloads máy này",
     "Alt+Q|ngắt kết nối",
     "Alt+Z|bật / tắt gõ tiếng Việt",
 };

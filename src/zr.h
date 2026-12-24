@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_VERSION "0.1.0"
+#define ZR_VERSION "0.2.0"
 
 /* ---- fonts (fonts.c, from zeroterm) ---- */
 struct font {
@@ -103,6 +103,7 @@ extern const int nhelp_session, nhelp_main, nhelp_files;
 enum { T_RDP, T_VNC, T_SSH, NTYPE };
 struct host {
     int type, size;                     /* size: index into rdp_sizes */
+    int share;                          /* RDP: the remote side sees share_dir() as a drive */
     char name[48], addr[128], port[8], user[64], pass[96];
 };
 #define MAXHOST 64
@@ -115,6 +116,7 @@ extern const int rdp_sizes[NSIZE][2];
 void hosts_load(void);
 int hosts_save(void);
 const char *cfg_file(const char *name);     /* static buffer */
+const char *share_dir(void);                /* ~/Downloads, static buffer */
 int host_port(const struct host *h);
 
 /* ---- remote screens (session.c + zr-rdp.so / zr-vnc.so) ---- */
@@ -127,6 +129,7 @@ struct backend {
     void (*key)(int key, int mods);     /* a whole key stroke */
     void (*mouse)(int x, int y, int buttons, int changed);  /* bit 0 left, 1 middle, 2 right */
     void (*wheel)(int x, int y, int up);
+    void (*clip)(const char *utf8, int len);    /* the clipboard here has new text; may be called early */
     void (*refresh)(void);
     void (*close)(void);
 };
@@ -135,6 +138,8 @@ int session_run(struct host *h);
 void sess_screen(uint16_t *px, int w, int h, int stride);   /* new or resized RGB565 desktop */
 void sess_dirty(int x, int y, int w, int h);
 void sess_pointer(int x, int y);                            /* the server moved the pointer */
+void sess_clip(const char *utf8, int len);                  /* text copied on the remote side */
+void sess_toast(const char *s);
 char *sess_ask(const char *label, int secret);              /* connect thread only; malloc'd or NULL */
 int sess_confirm(const char *msg);                          /* connect thread only */
 int us_key(int ch, int *shift);     /* evdev code (= PC scancode) of a character on a US keyboard, 0 = none */

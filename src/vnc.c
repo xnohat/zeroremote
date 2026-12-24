@@ -1,8 +1,10 @@
 /* VNC through libvncclient, asking the server for RGB565 so nothing is converted here. */
+#include <arpa/inet.h>
 #include <rfb/rfbclient.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 #include "zr.h"
 
 static rfbClient *cl;
@@ -63,22 +65,107 @@ static rfbCredential *get_cred(rfbClient *c, int type)
     return r;
 }
 
-static void cut_text(rfbClient *c, const char *s, int n) { if (n > 0 && n < CLIP_MAX) clip_add(s, n); }
+/* ---- clipboard ----
+ * libvncclient 0.9.15 only understands clipboard text that is pushed at it. TigerVNC and others
+ * announce new text (notify) and wait to be asked, so these messages are read here instead. */
+static char *out, *last;    /* waiting to be sent; the text offered most recently */
+static int outlen, lastlen;
+static long out_since;
 
-static void cut_latin1(rfbClient *c, const char *s, int n)
+static int ext_send(uint32_t flags, const uint32_t *extra)
 {
-    if (n <= 0 || n > CLIP_MAX / 2) return;
-    char *o = malloc(n * 2);
+    rfbClientCutTextMsg m = { .type = rfbClientCutText };
+    uint32_t b[2] = { htonl(flags), extra ? htonl(*extra) : 0 };
+    int n = extra ? 8 : 4;
+    m.length = htonl((uint32_t)-n);
+    return WriteToRFBServer(cl, (char *)&m, sz_rfbClientCutTextMsg) && WriteToRFBServer(cl, (char *)b, n);
+}
+
+static void ext_text(uint8_t *d, uint32_t n)    /* zlib stream: size, text with a final 0 */
+{
+    enum { MAX = CLIP_MAX * 2 };                /* room for CR LF line ends */
+    uint8_t *t = malloc(MAX + 4);
+    z_stream z = { .next_in = d, .avail_in = n, .next_out = t, .avail_out = MAX + 4 };
+    if (!t || inflateInit(&z) != Z_OK) { free(t); return; }
+    int r = inflate(&z, Z_SYNC_FLUSH);
+    uint32_t got = z.total_out, size;
+    inflateEnd(&z);
+    if ((r == Z_OK || r == Z_STREAM_END || r == Z_BUF_ERROR) && got >= 4) {
+        memcpy(&size, t, 4);
+        size = ntohl(size);
+        if (size > got - 4) sess_toast("Clipboard bên kia quá lớn, bỏ qua");
+        else {
+            uint32_t w = 0;
+            char *s = (char *)t + 4;
+            for (uint32_t i = 0; i < size && s[i]; i++) if (s[i] != '\r' || i + 1 >= size || s[i + 1] != '\n') s[w++] = s[i];
+            if (w > CLIP_MAX) sess_toast("Clipboard bên kia quá lớn, bỏ qua");
+            else sess_clip(s, w);
+        }
+    }
+    free(t);
+}
+
+static void latin1_text(const uint8_t *s, uint32_t n)
+{
+    char *o = malloc(n * 2 + 1);
     int l = 0;
     if (!o) return;
-    for (int i = 0; i < n; i++) {
-        unsigned char ch = s[i];
-        if (ch < 0x80) o[l++] = ch;
-        else { o[l++] = 0xC0 | ch >> 6; o[l++] = 0x80 | (ch & 63); }
+    for (uint32_t i = 0; i < n; i++) {
+        if (s[i] < 0x80) o[l++] = s[i];
+        else { o[l++] = 0xC0 | s[i] >> 6; o[l++] = 0x80 | (s[i] & 63); }
     }
-    clip_add(o, l);
+    if (l <= CLIP_MAX) sess_clip(o, l);
     free(o);
 }
+
+/* the message type is already read */
+static int cut_message(void)
+{
+    uint8_t h[7];
+    uint32_t n, f = 0;
+    if (!ReadFromRFBServer(cl, (char *)h, 7)) return 0;
+    memcpy(&n, h + 3, 4);
+    n = ntohl(n);
+    int ext = (int32_t)n < 0;
+    if (ext) n = -n;
+    if (n > 4u << 20) return 0;
+    uint8_t *d = malloc(n + 1);
+    if (!d || !ReadFromRFBServer(cl, (char *)d, n)) { free(d); return 0; }
+    int ok = 1;
+    if (!ext) latin1_text(d, n);
+    else if (n >= 4) {
+        memcpy(&f, d, 4);
+        f = ntohl(f);
+        if (f & rfbExtendedClipboard_Caps) {
+            uint32_t max = CLIP_MAX;            /* larger text is only announced */
+            cl->extendedClipboardServerCapabilities = rfbExtendedClipboard_Text;
+            ok = ext_send(rfbExtendedClipboard_Caps | rfbExtendedClipboard_Text | rfbExtendedClipboard_Request |
+                          rfbExtendedClipboard_Notify | rfbExtendedClipboard_Provide, &max);
+        } else if (f & rfbExtendedClipboard_Provide) {
+            if (f & rfbExtendedClipboard_Text) ext_text(d + 4, n - 4);
+        } else if (f & rfbExtendedClipboard_Notify) {
+            if (f & rfbExtendedClipboard_Text) ok = ext_send(rfbExtendedClipboard_Request | rfbExtendedClipboard_Text, NULL);
+        } else if (f & rfbExtendedClipboard_Request) {
+            if (last) ok = SendClientCutTextUTF8(cl, last, lastlen);
+        } else if (f & rfbExtendedClipboard_Peek)
+            ok = ext_send(rfbExtendedClipboard_Notify | (last ? rfbExtendedClipboard_Text : 0), NULL);
+    }
+    free(d);
+    return ok;
+}
+
+/* one message from the server */
+static int message(void)
+{
+    char type;
+    if (!ReadFromRFBServer(cl, &type, 1)) return 0;
+    if (type == rfbServerCutText) return cut_message();
+    cl->bufoutptr--;            /* not ours: put the byte back, it still is in the buffer */
+    cl->buffered++;
+    return HandleRFBServerMessage(cl);
+}
+
+static void no_text(rfbClient *c, const char *s, int n) {}  /* makes the library ask for the extension */
 
 static int c_connect(struct host *h, char *err, int n)
 {
@@ -97,8 +184,7 @@ static int c_connect(struct host *h, char *err, int n)
     cl->GotFrameBufferUpdate = got_update;
     cl->GetPassword = get_password;
     cl->GetCredential = get_cred;
-    cl->GotXCutText = cut_latin1;
-    cl->GotXCutTextUTF8 = cut_text;
+    cl->GotXCutTextUTF8 = no_text;
     cl->appData.encodingsString = "tight zrle copyrect ultra hextile zlib corre rre raw";
     cl->appData.compressLevel = 6;
     cl->appData.qualityLevel = 6;
@@ -119,13 +205,52 @@ static int c_connect(struct host *h, char *err, int n)
 static int c_fds(int *fds, int max) { fds[0] = cl->sock; return 1; }
 static int c_pending(void) { return cl->buffered > 0; }
 
+/* Old servers only take Latin-1. Newer ones say after the connection is up that they take
+ * UTF-8, so text with other letters waits a moment for that. */
+static void clip_flush(void)
+{
+    if (!out) return;
+    if (cl->extendedClipboardServerCapabilities) SendClientCutTextUTF8(cl, out, outlen);
+    else {
+        char *l1 = malloc(outlen + 1);
+        int n = 0, fits = 1;
+        for (const char *p = out; l1 && p < out + outlen;) {
+            uint32_t c;
+            p = utf8_next(p, &c);
+            if (c > 0xFF) { fits = 0; break; }
+            l1[n++] = c;
+        }
+        if (l1 && fits) SendClientCutText(cl, l1, n);
+        free(l1);
+        if (!fits) {
+            if (now_ms() - out_since < 3000) return;
+            sess_toast("VNC này không nhận chữ có dấu: Alt+V");
+        }
+    }
+    free(last);
+    last = out;
+    lastlen = outlen;
+    out = NULL;
+}
+
+static void c_clip(const char *s, int n)
+{
+    free(out);
+    if (!(out = malloc(n + 1))) return;
+    memcpy(out, s, n);
+    out[n] = 0;
+    outlen = n;
+    out_since = now_ms();
+}
+
 static int c_pump(char *err, int n)
 {
+    clip_flush();
     for (int i = 0; i < 20; i++) {      /* a few messages, then let the screen catch up */
         int r = cl->buffered > 0 ? 1 : WaitForMessage(cl, 0);
         if (r < 0) return -1;
         if (!r) return 0;
-        if (!HandleRFBServerMessage(cl)) return -1;
+        if (!message()) return -1;
     }
     return 0;
 }
@@ -183,5 +308,5 @@ static void c_refresh(void) { SendFramebufferUpdateRequest(cl, 0, 0, cl->width, 
 static void c_close(void) { rfbClientCleanup(cl); }
 
 const struct backend zr_backend = {
-    c_connect, c_fds, c_pending, c_pump, c_key, c_mouse, c_wheel, c_refresh, c_close,
+    c_connect, c_fds, c_pending, c_pump, c_key, c_mouse, c_wheel, c_clip, c_refresh, c_close,
 };

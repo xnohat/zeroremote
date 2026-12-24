@@ -31,6 +31,15 @@ const char *cfg_file(const char *name)
     return p;
 }
 
+const char *share_dir(void)
+{
+    static char p[300];
+    const char *h = getenv("HOME");
+    snprintf(p, sizeof p, "%.280s/Downloads", h ? h : "/tmp");
+    mkdir(p, 0755);
+    return p;
+}
+
 int host_port(const struct host *h)
 {
     int p = atoi(*h->port ? h->port : type_port[h->type]);
@@ -50,6 +59,7 @@ void hosts_load(void)
             if (nhosts == MAXHOST) break;
             h = &hosts[nhosts++];
             memset(h, 0, sizeof *h);
+            h->share = 1;
             continue;
         }
         char *v = strchr(line, '=');
@@ -62,6 +72,7 @@ void hosts_load(void)
             h->size = atoi(v);
             if (h->size < 0 || h->size >= NSIZE) h->size = 0;
         }
+        else if (!strcmp(line, "share")) h->share = atoi(v) != 0;
         STR(name); STR(addr); STR(port); STR(user); STR(pass);
     }
     fclose(f);
@@ -78,8 +89,8 @@ int hosts_save(void)
     if (!f) return -1;
     for (int i = 0; i < nhosts; i++) {
         struct host *h = &hosts[i];
-        fprintf(f, "[host]\ntype=%s\nname=%s\naddr=%s\nport=%s\nuser=%s\npass=%s\nsize=%d\n\n",
-                type_name[h->type], h->name, h->addr, h->port, h->user, h->pass, h->size);
+        fprintf(f, "[host]\ntype=%s\nname=%s\naddr=%s\nport=%s\nuser=%s\npass=%s\nsize=%d\nshare=%d\n\n",
+                type_name[h->type], h->name, h->addr, h->port, h->user, h->pass, h->size, h->share);
     }
     int bad = fflush(f) || fsync(fd);
     if (fclose(f) || bad) { unlink(tmp); return -1; }
