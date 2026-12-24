@@ -11,6 +11,8 @@ Client RDP, VNC, SSH và SCP cho M5 CardputerZero: màn 320x170, ít RAM, chỉ 
   - Trong ZeroDesk (từ 0.4.0): file copy ở trình quản lý file dùng được luôn, file nhận về dán lại được.
 - **Chia file qua RDP**: Windows thấy ổ `Zero`, chính là `~/Downloads` của máy này. Bật/tắt cho từng máy.
 - **Âm thanh RDP**: nghe tiếng máy kia trên loa máy này. Từng máy chọn được: nghe ở đây, để máy kia kêu, hoặc tắt.
+- **Micro**: RDP chọn "Nghe + micro máy này" ở mục Âm thanh (mặc định tắt; khi bật, app bên kia mở micro lúc nào cũng được).
+  VNC không có tiếng lẫn micro, nên menu Fn+H, mục "Tiếng + micro" đưa cả hai qua SSH: máy kia phải là Linux có `pactl`, `parec`.
 - **Trong ZeroDesk** (từ 0.4.0): RDP và VNC mở ở cửa sổ riêng, đúng độ phân giải, dùng chuột thật, hiện hình con trỏ của máy kia.
   Đổi cỡ cửa sổ thì Windows đổi khổ màn theo (VNC thì phóng vừa cửa sổ). Alt+Enter toàn màn hình, Fn+H (bàn phím ngoài: Win+H) mở menu, Alt+Q ngắt.
 - **SSH**: mở `ssh` trong ZeroTerm.
@@ -44,7 +46,7 @@ Bàn phím ngoài không có Fn: giữ phím Win thay Fn.
 - Chỉ bật bộ gõ tiếng Việt ở một bên. Unikey bên Windows đang bật thì "dir" sẽ thành "dỉ".
 - Khi đang nối, máy từ xa đọc được clipboard, và đọc/ghi được `~/Downloads` nếu bật chia file. Máy lạ thì chọn "Chia file: Không".
 - Nhận file qua VNC cần trình quản lý file bên kia để đường dẫn vào clipboard dạng chữ (nhiều app Linux có, Windows Explorer thì không). Server VNC đời cũ không nhận chữ có dấu qua clipboard, lúc đó dùng Alt+V.
-- RDP chưa có micro, và không vào được máy bắt buộc kênh đồ hoạ RDPGFX (như GNOME Remote Desktop).
+- RDP không vào được máy bắt buộc kênh đồ hoạ RDPGFX (như GNOME Remote Desktop).
 
 ## Build
 

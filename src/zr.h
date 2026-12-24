@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_VERSION "0.5.0"
+#define ZR_VERSION "0.6.0"
 
 /* ---- fonts (fonts.c, from zeroterm) ---- */
 struct font {
@@ -108,12 +108,12 @@ extern const int nhelp_window, nhelp_session, nhelp_main, nhelp_files;
 #define C_SEL     0x2A7F
 
 /* ---- saved machines (hosts.c) ---- */
-enum { S_HERE, S_THERE, S_OFF, NSOUND };
+enum { S_HERE, S_THERE, S_OFF, S_MIC, NSOUND };    /* saved as numbers; S_MIC: heard here, and our microphone there */
 enum { T_RDP, T_VNC, T_SSH, NTYPE };
 struct host {
     int type, size;                     /* size: index into rdp_sizes */
     int share;                          /* RDP: the remote side sees share_dir() as a drive */
-    int sound;                          /* RDP: S_HERE, S_THERE, S_OFF */
+    int sound;                          /* RDP: one of the above */
     char name[48], addr[128], port[8], user[64], pass[96];
 };
 #define MAXHOST 64
@@ -204,8 +204,15 @@ int sf_rename(const char *from, const char *to, int replace);
 int sf_get(const char *remote, int fd);
 int sf_put(int fd, const char *remote, unsigned mode);
 
+/* ---- sound and microphone over ssh, for VNC (voice.c) ---- */
+int voice_start(const struct host *h);      /* 0 started, -1 see sf_err */
+void voice_stop(void);
+int voice_on(void);
+int voice_check(char *why, int n);          /* 1 once when it ended by itself */
+
 /* ---- two-pane file copy (files.c) ---- */
 int files_run(struct host *h);
+int files_login(struct host *h);             /* connects when needed, asking for a password; keeps it in h */
 int files_pick(char ***paths);              /* choose files on this machine; count, 0 = cancelled */
 /* over SFTP to h, connecting first when needed; number of files copied or -1. idle runs meanwhile. */
 int files_send(struct host *h, char **paths, int n, char *where, int wn, void (*idle)(void));

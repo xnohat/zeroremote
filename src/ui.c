@@ -368,7 +368,10 @@ const char *const help_session[] = {
     "Chia file|RDP: ổ Zero trong This PC",
     "|chính là ~/Downloads máy này",
     "#Tiếng và thoát",
-    "Âm thanh|RDP: chọn ở màn Sửa máy (phím E)",
+    "Âm thanh|RDP: chọn ở màn Sửa máy (phím E),",
+    "|có mục Nghe + micro",
+    "Fn+H|VNC: mục Tiếng + micro (qua SSH,",
+    "|máy kia là Linux)",
     "Fn+A S D|tắt tiếng / nhỏ / to",
     "Alt+Q|ngắt kết nối",
     "Alt+Z|bật / tắt gõ tiếng Việt",
@@ -391,6 +394,10 @@ const char *const help_window[] = {
     "Alt+G|nhận file vừa copy bên kia về",
     "|~/Downloads, dán được ở máy này",
     "Alt+V|gõ clipboard thành phím",
+    "#Tiếng và micro",
+    "RDP|màn Sửa máy (E), mục Âm thanh",
+    "VNC|menu, mục Tiếng + micro (qua SSH,",
+    "|máy kia là Linux)",
 };
 const int nhelp_window = sizeof help_window / sizeof *help_window;
 

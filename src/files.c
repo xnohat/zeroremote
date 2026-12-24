@@ -399,7 +399,7 @@ static int connect_(struct host *h)
         fb_fill(0, 0, fb_w, fb_h, 0);
         ui_busy("Đang kết nối...", msg);
         rc = sf_connect(h, *pw ? pw : NULL);
-        if (!rc) return 0;
+        if (!rc) { snprintf(h->pass, sizeof h->pass, "%s", pw); return 0; }
         fb_fill(0, 0, fb_w, fb_h, 0);
         if (rc == -2) {
             const char *t = *pw ? "Sai mật khẩu" : h->name;
@@ -412,6 +412,8 @@ static int connect_(struct host *h)
 }
 
 /* ---- used from inside a remote session ---- */
+int files_login(struct host *h) { return sf_alive() ? 0 : connect_(h); }
+
 int files_pick(char ***out)
 {
     static char last[PATHMAX];

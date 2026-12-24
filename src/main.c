@@ -113,7 +113,7 @@ static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
             } else {
                 if (i == R_TYPE) snprintf(s, sizeof s, "< %s >%s", type_name[h->type], h->type == T_SSH ? "  (có cả SCP)" : "");
                 else if (i == R_SHARE) snprintf(s, sizeof s, h->share ? "< Có >  máy kia thấy ~/Downloads" : "< Không >");
-                else if (i == R_SOUND) snprintf(s, sizeof s, "< %s >", h->sound == S_HERE ? "Nghe ở máy này" : h->sound == S_THERE ? "Để máy kia kêu" : "Tắt");
+                else if (i == R_SOUND) snprintf(s, sizeof s, "< %s >", h->sound == S_HERE ? "Nghe ở máy này" : h->sound == S_MIC ? "Nghe + micro máy này" : h->sound == S_THERE ? "Để máy kia kêu" : "Tắt");
                 else snprintf(s, sizeof s, "< %dx%d >%s", rdp_sizes[h->size][0], rdp_sizes[h->size][1],
                               h->size == 0 ? "  dễ đọc nhất" : h->size == NSIZE - 1 ? "  rộng nhất" : "");
                 fb_fill(72, y, fb_w - 78, 14, f ? C_SEL : 0x10A2);
@@ -138,7 +138,12 @@ static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
             int d = c == K_LEFT ? -1 : 1;
             if (row == R_TYPE) h->type = (h->type + d + NTYPE) % NTYPE;
             else if (row == R_SHARE) h->share = !h->share;
-            else if (row == R_SOUND) h->sound = (h->sound + d + NSOUND) % NSOUND;
+            else if (row == R_SOUND) {       /* shown in this order */
+                static const int order[NSOUND] = { S_HERE, S_MIC, S_THERE, S_OFF };
+                int i = 0;
+                while (order[i] != h->sound) i++;
+                h->sound = order[(i + d + NSOUND) % NSOUND];
+            }
             else h->size = (h->size + d + NSIZE) % NSIZE;
         } else if (row == R_PASS && (k.mods & M_ALT) && (c == 'p' || c == 'P')) show = !show;
         else if (!save && val[row]) {

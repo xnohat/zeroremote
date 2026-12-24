@@ -506,6 +506,22 @@ static void send_files(void)
     redraw();
 }
 
+static void voice(void)
+{
+    if (B->offer) {
+        toast(C.h->sound == S_MIC ? "Micro đang bật (đổi ở màn Sửa máy)" : "Bật micro: Sửa máy, mục Âm thanh", 3500);
+        return;
+    }
+    if (voice_on()) { voice_stop(); toast("Đã tắt tiếng và micro", 1500); return; }
+    struct host *h = ssh_host();
+    if (h) {
+        if (files_login(h) < 0) sftp_failed();
+        else if (voice_start(h) < 0) ui_msg("Tiếng và micro", sf_err);
+        else toast("Đã bật tiếng và micro (qua SSH)", 3000);
+    }
+    redraw();
+}
+
 static void get_files(void)
 {
     if (B->fetch) {
@@ -561,7 +577,7 @@ static void type_clip(void)
     toast(n >= 4000 ? "Đã gõ 4000 ký tự đầu" : "Đã gõ clipboard", 1200);
 }
 
-enum { A_QUIT = 1, A_MOUSE, A_CLIP, A_REFRESH, A_IN, A_OUT, A_HELP, A_DBL, A_SEND, A_GET, A_FULL, A_KEY };
+enum { A_QUIT = 1, A_MOUSE, A_CLIP, A_REFRESH, A_IN, A_OUT, A_HELP, A_DBL, A_SEND, A_GET, A_FULL, A_VOICE, A_KEY };
 static int quit;
 void sess_window_closed(void) { if (!cur_live) _exit(0); quit = 1; }
 
@@ -583,6 +599,7 @@ static void action(int a)
     case A_DBL: click(1); click(1); break;
     case A_SEND: if (dragging) drop(); send_files(); break;
     case A_GET: if (dragging) drop(); get_files(); break;
+    case A_VOICE: if (dragging) drop(); voice(); break;
     case A_FULL: if (ui_x) ui_x->fullscreen(); break;
     case A_HELP: if (ui_x) ui_help(help_window, nhelp_window); else ui_help(help_session, nhelp_session); sess_dirty(0, 0, rw, rh); break;
     }
@@ -600,6 +617,7 @@ static const struct item menu_lcd[] = {
     { "Gõ clipboard", "Alt+V", A_CLIP, 0, 0 },
     { "Gửi file", "Alt+C", A_SEND, 0, 0 },
     { "Nhận file", "Alt+G", A_GET, 0, 0 },
+    { "Tiếng + micro", "", A_VOICE, 0, 0 },
     { "Chuột / mũi tên", "Alt+M", A_MOUSE, 0, 0 },
     { "Double click", "Alt+D", A_DBL, 0, 0 },
     { "Phóng to", "Alt+2", A_IN, 0, 0 },
@@ -618,6 +636,7 @@ static const struct item menu_x[] = {
     { "Win+L", "", A_KEY, 'l', M_META },
     { "Gửi file", "Alt+C", A_SEND, 0, 0 },
     { "Nhận file", "Alt+G", A_GET, 0, 0 },
+    { "Tiếng + micro", "", A_VOICE, 0, 0 },
     { "Gõ clipboard", "Alt+V", A_CLIP, 0, 0 },
     { "Toàn màn hình", "Alt+Enter", A_FULL, 0, 0 },
     { "Tải lại hình", "", A_REFRESH, 0, 0 },
@@ -856,6 +875,10 @@ int session_run(struct host *h)
             if (due < to) to = due;
         }
         clip_watch();
+        if (voice_on()) {
+            char why[80];
+            if (voice_check(why, sizeof why)) toast(why, 5000);
+        }
         if (resize_due) {
             long t = resize_due - now_ms();
             if (t <= 0) { resize_due = 0; if (B->resize && (resize_w != rw || resize_h != rh)) B->resize(resize_w, resize_h); }
@@ -868,6 +891,7 @@ int session_run(struct host *h)
         if (quit) break;
         if (B->pump(err, sizeof err) < 0) { gone = 1; break; }
     }
+    voice_stop();
     sf_close();
     cur_live = 0;
     if (!gone) { if (buttons) send_buttons(0); B->close(); leave(0); }
