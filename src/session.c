@@ -840,6 +840,7 @@ int session_run(struct host *h)
     if (!(B = plugin(h->type == T_RDP ? "zr-rdp.so" : "zr-vnc.so", "zr_backend"))) return 0;
     sess_w = rdp_sizes[h->size][0]; sess_h = rdp_sizes[h->size][1];
     if (getenv("ZDWIN_DIR") && getenv("DISPLAY")) open_window(h);
+    int echo = h->type == T_RDP && h->sound == S_MIC ? echo_start() : 0;
     for (int rc; (rc = do_connect(h)) != 0;) {
         fb_fill(0, 0, fb_w, fb_h, 0);
         if (rc == -2) {
@@ -851,6 +852,7 @@ int session_run(struct host *h)
     input_reset();
     if (ui_x) { cur_live = 1; cursor_show(); toast("Fn+H: menu   Alt+Enter: toàn màn hình", 3000); }
     else toast("Fn+H: menu   Alt+1/2: thu phóng", 3000);
+    if (echo) toast("Không bật được khử vọng, nên đeo tai nghe", 5000);
     long last = 0, cost = 0;
     int gone = 0;
     while (!quit) {

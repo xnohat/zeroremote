@@ -13,6 +13,7 @@ Client RDP, VNC, SSH và SCP cho M5 CardputerZero: màn 320x170, ít RAM, chỉ 
 - **Âm thanh RDP**: nghe tiếng máy kia trên loa máy này. Từng máy chọn được: nghe ở đây, để máy kia kêu, hoặc tắt.
 - **Micro**: RDP chọn "Nghe + micro máy này" ở mục Âm thanh (mặc định tắt; khi bật, app bên kia mở micro lúc nào cũng được).
   VNC không có tiếng lẫn micro, nên menu Fn+H, mục "Tiếng + micro" đưa cả hai qua SSH: máy kia phải là Linux có `pactl`, `parec`.
+  Khi micro bật, app tự chạy khử vọng và lọc ồn của PipeWire (WebRTC) cho riêng phiên đó, khoảng 10% một nhân CPU.
 - **Trong ZeroDesk** (từ 0.4.0): RDP và VNC mở ở cửa sổ riêng, đúng độ phân giải, dùng chuột thật, hiện hình con trỏ của máy kia.
   Đổi cỡ cửa sổ thì Windows đổi khổ màn theo (VNC thì phóng vừa cửa sổ). Alt+Enter toàn màn hình, Fn+H (bàn phím ngoài: Win+H) mở menu, Alt+Q ngắt.
 - **SSH**: mở `ssh` trong ZeroTerm.

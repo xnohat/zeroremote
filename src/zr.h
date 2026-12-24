@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_VERSION "0.6.0"
+#define ZR_VERSION "0.6.1"
 
 /* ---- fonts (fonts.c, from zeroterm) ---- */
 struct font {
@@ -207,6 +207,8 @@ int sf_put(int fd, const char *remote, unsigned mode);
 /* ---- sound and microphone over ssh, for VNC (voice.c) ---- */
 int voice_start(const struct host *h);      /* 0 started, -1 see sf_err */
 void voice_stop(void);
+int echo_start(void);                       /* our sound and microphone then go through an echo canceller */
+void echo_stop(void);
 int voice_on(void);
 int voice_check(char *why, int n);          /* 1 once when it ended by itself */
 

@@ -1,6 +1,6 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections
-VERSION  = 0.6.0
+VERSION  = 0.6.1
 APPDIR   = /usr/share/APPLaunch
 LIBDIR   = /usr/lib/zeroremote
 OBJ      = src/main.o src/ui.o src/hosts.o src/session.o src/sftp.o src/files.o src/fb.o src/input.o src/clip.o src/cfiles.o src/voice.o src/fonts.o
@@ -47,7 +47,7 @@ deb: all
 	rm -rf build/deb
 	$(MAKE) install DESTDIR=build/deb
 	install -d build/deb/DEBIAN
-	printf 'Package: zeroremote\nVersion: $(VERSION)\nArchitecture: arm64\nMaintainer: zeroremote\nDepends: libc6, libfreerdp3-3, libfreerdp-client3-3, libwinpr3-3, libvncclient1, zlib1g, openssh-client\nRecommends: zeroterm, pulseaudio-utils, libx11-6, libxext6, libxrender1\nSection: net\nPriority: optional\nDescription: RDP, VNC, SSH and SCP client for the M5 CardputerZero\n Remote desktops scaled for the 320x170 screen, with the pointer on the\n Fn keys, and a two-pane file copy over SSH.\n' > build/deb/DEBIAN/control
+	printf 'Package: zeroremote\nVersion: $(VERSION)\nArchitecture: arm64\nMaintainer: zeroremote\nDepends: libc6, libfreerdp3-3, libfreerdp-client3-3, libwinpr3-3, libvncclient1, zlib1g, openssh-client\nRecommends: zeroterm, pulseaudio-utils, libspa-0.2-modules, libx11-6, libxext6, libxrender1\nSection: net\nPriority: optional\nDescription: RDP, VNC, SSH and SCP client for the M5 CardputerZero\n Remote desktops scaled for the 320x170 screen, with the pointer on the\n Fn keys, and a two-pane file copy over SSH.\n' > build/deb/DEBIAN/control
 	dpkg-deb -Zgzip --build --root-owner-group build/deb zeroremote_$(VERSION)_arm64.deb
 
 clean:

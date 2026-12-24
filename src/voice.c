@@ -2,6 +2,7 @@
  * There (Linux with PulseAudio or PipeWire) our microphone shows up as a source of its own. */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,59 @@
 #include <unistd.h>
 #include "zr.h"
 
+/* ---- echo canceller ----
+ * PipeWire's WebRTC one, for this session only: PULSE_SINK and PULSE_SOURCE lead our streams
+ * through it. A keeper process holds it and removes it when our end of the pipe closes, so it
+ * goes away however we end. */
+static int keep = -1;
+
+int echo_start(void)
+{
+    static const char sh[] =
+        "m=$(pactl load-module module-echo-cancel aec_method=webrtc source_name=$1 sink_name=$2 "
+        "source_properties=node.description=ZeroRemote-mic sink_properties=node.description=ZeroRemote) || exit 1\n"
+        "echo; exec >/dev/null; cat; pactl unload-module $m\n";
+    char mic[40], spk[40], c;
+    int in[2], out[2], ok = 0;
+    if (keep >= 0) return 0;
+    snprintf(mic, sizeof mic, "zr_mic_%d_%ld", (int)getpid(), now_ms() % 1000000);
+    snprintf(spk, sizeof spk, "zr_spk_%d_%ld", (int)getpid(), now_ms() % 1000000);
+    if (pipe2(in, O_CLOEXEC)) return -1;
+    if (pipe2(out, O_CLOEXEC)) { close(in[0]); close(in[1]); return -1; }
+    pid_t p = fork();
+    if (p == 0) {
+        if (fork()) _exit(0);           /* reaped by init */
+        setsid();                       /* the launcher kills our whole group */
+        int nul = open("/dev/null", O_WRONLY);
+        dup2(in[0], 0); dup2(out[1], 1); dup2(nul, 2);
+        for (int i = 3; i < 256; i++) close(i);
+        execl("/bin/sh", "sh", "-c", sh, "zeroremote", mic, spk, (char *)NULL);
+        _exit(127);
+    }
+    close(in[0]); close(out[1]);
+    if (p > 0) {
+        struct pollfd f = { out[0], POLLIN, 0 };
+        waitpid(p, NULL, 0);
+        ok = poll(&f, 1, 5000) > 0 && read(out[0], &c, 1) == 1;
+    }
+    close(out[0]);
+    if (!ok) { close(in[1]); return -1; }
+    keep = in[1];
+    setenv("PULSE_SOURCE", mic, 1);
+    setenv("PULSE_SINK", spk, 1);
+    return 0;
+}
+
+void echo_stop(void)
+{
+    if (keep < 0) return;
+    close(keep);
+    keep = -1;
+    unsetenv("PULSE_SOURCE");
+    unsetenv("PULSE_SINK");
+}
+
+/* ---- the connection ---- */
 static pid_t pid;
 static char *ask, errfile[200];
 
@@ -31,6 +85,8 @@ static const char there[] =
 
 int voice_on(void) { return pid > 0; }
 
+static void clean(void);
+
 int voice_start(const struct host *h)
 {
     const char *av[48];
@@ -49,6 +105,7 @@ int voice_start(const struct host *h)
     n += ssh_args(h, av + n, 32);
     av[n++] = "-o"; av[n++] = "NumberOfPasswordPrompts=1";
     av[n++] = "-T"; av[n++] = "--"; av[n++] = h->addr; av[n++] = there; av[n] = NULL;
+    echo_start();               /* without it there is just more echo */
     pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
@@ -61,7 +118,7 @@ int voice_start(const struct host *h)
         execv("/bin/sh", (char **)av);
         _exit(127);
     }
-    if (pid < 0) { pid = 0; unlink(ask); return -1; }
+    if (pid < 0) { clean(); return -1; }
     setpgid(pid, pid);
     return 0;
 }
@@ -69,6 +126,7 @@ int voice_start(const struct host *h)
 static void clean(void)
 {
     pid = 0;
+    echo_stop();
     unlink(ask);
     free(ask);
     ask = NULL;
