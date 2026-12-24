@@ -1,0 +1,7 @@
+zeroremote
+*.so
+src/*.o
+build/
+*.deb
+__pycache__/
+.claude/settings.local.json

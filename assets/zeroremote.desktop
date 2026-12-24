@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=ZeroRemote
+Exec=/usr/share/APPLaunch/bin/zeroremote
+Icon=share/images/zeroremote.png
+Terminal=false
+Type=Application
