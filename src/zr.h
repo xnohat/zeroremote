@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_VERSION "0.2.0"
+#define ZR_VERSION "0.3.0"
 
 /* ---- fonts (fonts.c, from zeroterm) ---- */
 struct font {
@@ -100,10 +100,12 @@ extern const int nhelp_session, nhelp_main, nhelp_files;
 #define C_SEL     0x2A7F
 
 /* ---- saved machines (hosts.c) ---- */
+enum { S_HERE, S_THERE, S_OFF, NSOUND };
 enum { T_RDP, T_VNC, T_SSH, NTYPE };
 struct host {
     int type, size;                     /* size: index into rdp_sizes */
     int share;                          /* RDP: the remote side sees share_dir() as a drive */
+    int sound;                          /* RDP: S_HERE, S_THERE, S_OFF */
     char name[48], addr[128], port[8], user[64], pass[96];
 };
 #define MAXHOST 64

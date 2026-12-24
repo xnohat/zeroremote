@@ -1,6 +1,6 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections
-VERSION  = 0.2.0
+VERSION  = 0.3.0
 APPDIR   = /usr/share/APPLaunch
 LIBDIR   = /usr/lib/zeroremote
 OBJ      = src/main.o src/ui.o src/hosts.o src/session.o src/sftp.o src/files.o src/fb.o src/input.o src/clip.o src/fonts.o

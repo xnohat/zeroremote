@@ -1,5 +1,5 @@
 /* RDP through FreeRDP 3: 16-bit colour, classic bitmap updates, and only the channels for
- * the clipboard (text) and one shared folder. That keeps
+ * the clipboard (text), one shared folder and sound. That keeps
  * memory and CPU low; servers that insist on the graphics pipeline are not supported. */
 #include <freerdp/addin.h>
 #include <freerdp/channels/cliprdr.h>
@@ -259,7 +259,14 @@ static int c_connect(struct host *h, char *err, int n)
     freerdp_settings_set_bool(s, FreeRDP_CompressionEnabled, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_FastPathOutput, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_UnicodeInput, TRUE);
-    freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, FALSE);
+    freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, h->sound == S_HERE);
+    freerdp_settings_set_bool(s, FreeRDP_RemoteConsoleAudio, h->sound == S_THERE);
+    if (h->sound == S_HERE) {
+        /* a buffer of 200 ms: without it every Wi-Fi hiccup drops sound */
+        const char *snd[] = { "rdpsnd", "latency:200" };
+        if (!freerdp_client_add_static_channel(s, 2, snd) || !freerdp_client_add_dynamic_channel(s, 2, snd))
+            sess_toast("Không bật được âm thanh");
+    }
     freerdp_settings_set_bool(s, FreeRDP_DisableWallpaper, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_DisableFullWindowDrag, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_DisableMenuAnims, TRUE);

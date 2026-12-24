@@ -73,6 +73,10 @@ void hosts_load(void)
             if (h->size < 0 || h->size >= NSIZE) h->size = 0;
         }
         else if (!strcmp(line, "share")) h->share = atoi(v) != 0;
+        else if (!strcmp(line, "sound")) {
+            h->sound = atoi(v);
+            if (h->sound < 0 || h->sound >= NSOUND) h->sound = S_HERE;
+        }
         STR(name); STR(addr); STR(port); STR(user); STR(pass);
     }
     fclose(f);
@@ -89,8 +93,8 @@ int hosts_save(void)
     if (!f) return -1;
     for (int i = 0; i < nhosts; i++) {
         struct host *h = &hosts[i];
-        fprintf(f, "[host]\ntype=%s\nname=%s\naddr=%s\nport=%s\nuser=%s\npass=%s\nsize=%d\nshare=%d\n\n",
-                type_name[h->type], h->name, h->addr, h->port, h->user, h->pass, h->size, h->share);
+        fprintf(f, "[host]\ntype=%s\nname=%s\naddr=%s\nport=%s\nuser=%s\npass=%s\nsize=%d\nshare=%d\nsound=%d\n\n",
+                type_name[h->type], h->name, h->addr, h->port, h->user, h->pass, h->size, h->share, h->sound);
     }
     int bad = fflush(f) || fsync(fd);
     if (fclose(f) || bad) { unlink(tmp); return -1; }

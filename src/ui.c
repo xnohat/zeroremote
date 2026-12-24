@@ -348,6 +348,8 @@ const char *const help_session[] = {
     "Alt+V|gõ clipboard thành phím (ô mật khẩu)",
     "Chia file|RDP: ổ Zero trong This PC",
     "|chính là ~/Downloads máy này",
+    "Âm thanh|RDP: chọn ở màn Sửa máy (phím E)",
+    "Fn+A S D|tắt tiếng / nhỏ / to",
     "Alt+Q|ngắt kết nối",
     "Alt+Z|bật / tắt gõ tiếng Việt",
 };

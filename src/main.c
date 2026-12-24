@@ -82,11 +82,11 @@ static void open_host(int i, int files)
 }
 
 /* ---- form ---- */
-enum { R_TYPE, R_NAME, R_ADDR, R_PORT, R_USER, R_PASS, R_SIZE, R_SHARE, R_SAVE, NROW };
+enum { R_TYPE, R_NAME, R_ADDR, R_PORT, R_USER, R_PASS, R_SIZE, R_SHARE, R_SOUND, R_SAVE, NROW };
 
 static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
 {
-    static const char *const lab[NROW] = { "Kiểu", "Tên", "Địa chỉ", "Cổng", "User", "Mật khẩu", "Khổ màn", "Chia file", "" };
+    static const char *const lab[NROW] = { "Kiểu", "Tên", "Địa chỉ", "Cổng", "User", "Mật khẩu", "Khổ màn", "Chia file", "Âm thanh", "" };
     struct host o = *h;
     int row = isnew ? R_TYPE : R_NAME, show = 0;
     for (;;) {
@@ -94,10 +94,10 @@ static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
         char s[80];
         fb_fill(0, 0, fb_w, fb_h, C_BG);
         ui_bar(isnew ? "Thêm máy" : "Sửa máy", h->name);
-        char *val[NROW] = { NULL, h->name, h->addr, h->port, h->user, h->pass, NULL, NULL, NULL };
-        int cap[NROW] = { 0, sizeof h->name, sizeof h->addr, sizeof h->port, sizeof h->user, sizeof h->pass, 0, 0, 0 };
+        char *val[NROW] = { NULL, h->name, h->addr, h->port, h->user, h->pass, NULL, NULL, NULL, NULL };
+        int cap[NROW] = { 0, sizeof h->name, sizeof h->addr, sizeof h->port, sizeof h->user, sizeof h->pass, 0, 0, 0, 0 };
         for (int i = 0, y = 17; i < NROW; i++) {
-            if ((i == R_SIZE || i == R_SHARE) && h->type != T_RDP) continue;
+            if (i >= R_SIZE && i <= R_SOUND && h->type != T_RDP) continue;
             int f = i == row;
             if (i == R_SAVE) {
                 fb_fill(72, y, 100, 14, f ? C_SEL : 0x2104);
@@ -113,12 +113,13 @@ static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
             } else {
                 if (i == R_TYPE) snprintf(s, sizeof s, "< %s >%s", type_name[h->type], h->type == T_SSH ? "  (có cả SCP)" : "");
                 else if (i == R_SHARE) snprintf(s, sizeof s, h->share ? "< Có >  máy kia thấy ~/Downloads" : "< Không >");
+                else if (i == R_SOUND) snprintf(s, sizeof s, "< %s >", h->sound == S_HERE ? "Nghe ở máy này" : h->sound == S_THERE ? "Để máy kia kêu" : "Tắt");
                 else snprintf(s, sizeof s, "< %dx%d >%s", rdp_sizes[h->size][0], rdp_sizes[h->size][1],
                               h->size == 0 ? "  dễ đọc nhất" : h->size == NSIZE - 1 ? "  rộng nhất" : "");
                 fb_fill(72, y, fb_w - 78, 14, f ? C_SEL : 0x10A2);
                 fb_textn(F_SM, 75, y + 1, fb_w - 6, s, C_FG, TRANSPARENT);
             }
-            y += 15;
+            y += 14;
         }
         ui_foot(val[row] ? row == R_PASS ? "Enter:ô_kế Alt+P:hiện Ctrl+V:dán Ctrl+S:lưu Esc:huỷ" : "Enter:ô_kế Ctrl+V:dán Ctrl+S:lưu Esc:huỷ"
                          : row == R_SAVE ? "Enter:lưu Esc:huỷ" : "Fn+Z:trước Fn+C:sau Enter:ô_kế Ctrl+S:lưu Esc:huỷ");
@@ -137,6 +138,7 @@ static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
             int d = c == K_LEFT ? -1 : 1;
             if (row == R_TYPE) h->type = (h->type + d + NTYPE) % NTYPE;
             else if (row == R_SHARE) h->share = !h->share;
+            else if (row == R_SOUND) h->sound = (h->sound + d + NSOUND) % NSOUND;
             else h->size = (h->size + d + NSIZE) % NSIZE;
         } else if (row == R_PASS && (k.mods & M_ALT) && (c == 'p' || c == 'P')) show = !show;
         else if (!save && val[row]) {
@@ -145,7 +147,7 @@ static int edit_host(struct host *h, int isnew)     /* 1 = keep it */
         }
         if (mv) {
             row = (row + mv + NROW) % NROW;
-            while ((row == R_SIZE || row == R_SHARE) && h->type != T_RDP) row += mv;
+            while (row >= R_SIZE && row <= R_SOUND && h->type != T_RDP) row += mv;
         }
         if (save) {
             /* stray spaces are invisible here and break every lookup */
